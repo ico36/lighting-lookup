@@ -26,10 +26,13 @@ import { createPasswordResetToken } from '../lib/passwordReset';
 import { sendPasswordResetEmail } from '../lib/passwordResetMail';
 import { getPasswordRecord } from '../lib/passwordStore';
 
-// 要求自体の回数制限。ky-form(lib/passwordResetRateLimit.js)と同じ値
-// (email単位3回/h、ip単位10回/h)。存在しないメールアドレスへの要求も、存在する
-// アドレスへの要求と同じ形で数える(checkRateLimit()は呼ぶたびに数える既存の方式)。
-const REQUEST_LIMIT_EMAIL = 3;
+// 要求自体の回数制限。email単位は旧OTP方式のrequest-otpと同じ10回/h
+// (ky-formのlib/passwordResetRateLimit.jsは3回/hだが、ここは「パスワード設定メールを
+// 送る」ボタンと「パスワードを忘れた方」の両方がこの枠を共有するため、操作に慣れていない
+// 利用者が数回押すだけで429になってしまわないよう、OTP発行時と同じ理由で緩めてある)。
+// 存在しないメールアドレスへの要求も、存在するアドレスへの要求と同じ形で数える
+// (checkRateLimit()は呼ぶたびに数える既存の方式)。
+export const REQUEST_LIMIT_EMAIL = 10;
 const REQUEST_LIMIT_IP = 10;
 const REQUEST_WINDOW_SECONDS = 60 * 60; // 1時間
 

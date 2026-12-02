@@ -115,10 +115,17 @@ const LIB_WELCOME_EMAIL_JS = path.join(REPO_ROOT, 'lib', 'welcomeEmail.js');
 const LIB_PASSWORD_RESET_JS = path.join(REPO_ROOT, 'lib', 'passwordReset.js');
 
 // lib/passwordStore.js が読む `./redis`(password:{email}の読み書き)も同じフェイクへ。
-// lib/welcomeEmail.jsがpassword:{email}の有無を見てウェルカムメールの文面を
-// 出し分けるために呼ぶ。api/_auth.js・api/login.js・api/reset-password.jsからも
-// 呼ばれるが、現時点でテストから到達するのはlib/welcomeEmail.js経由のみ。
+// lib/welcomeEmail.js・api/_auth.js(issuedAt検証)・api/login.js・
+// api/reset-password.jsがそれぞれ呼ぶ。
 const LIB_PASSWORD_STORE_JS = path.join(REPO_ROOT, 'lib', 'passwordStore.js');
+
+// lib/quota.js が読む `./redis`(quota:{email}:{period.start}のカウンタ)も同じ
+// フェイクへ。admin(limits.searchLimitが無制限・period:null)はisCountable()が
+// falseになりそもそも読み書きしないため元々フェイク不要だったが、非adminの
+// ログイン成功(api/login.js・api/reset-password.js)をテストするには
+// readQuota()が実際にRedisへ触れるため必要になった。lib/quota.js自体は
+// 本物のまま読み込む。
+const LIB_QUOTA_JS = path.join(REPO_ROOT, 'lib', 'quota.js');
 
 // lib/contractStats.js が読む `./redis`(contract-status:activeのSET操作)も同じ
 // フェイクへ。`./subscription`はルール1(Stripe)経由で、`./ownerDeletion`経由の
@@ -178,6 +185,7 @@ export async function resolve(specifier, context, nextResolve) {
       parentPath === LIB_WELCOME_EMAIL_JS ||
       parentPath === LIB_PASSWORD_RESET_JS ||
       parentPath === LIB_PASSWORD_STORE_JS ||
+      parentPath === LIB_QUOTA_JS ||
       parentPath === LIB_CONTRACT_STATS_JS ||
       parentPath === LIB_STATS_SNAPSHOTS_JS ||
       parentPath === LIB_STATS_WEEKLY_EMAIL_JS

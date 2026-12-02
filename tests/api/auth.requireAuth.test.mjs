@@ -21,14 +21,27 @@ import { requireAuth } from '../../api/_auth.js';
 import * as fakeStripe from '../support/fakes/stripe.mjs';
 import { __resetFakeRedis } from '../support/fakes/redis.mjs';
 import { fakeReq, fakeRes } from '../support/fakeHttp.mjs';
+import { setPasswordRecord, getPasswordRecord } from '../../lib/passwordStore.js';
 
 const EMAIL = 'auth-test@example.com';
 const SESSION_SECRET = 'test-session-secret';
 
-// api/login.js の createSessionToken() と同じ組み立て方(exportされていないため複製)。
+// パスワードログイン方式移行前(OTP時代)に発行されていた旧形式(3パート、
+// issuedAtを持たない)。api/_auth.jsのcreateSessionToken()は既に新形式(4パート)
+// しか発行しないため、exportされていないこの組み立て方を複製して後方互換を検証する。
 function makeToken(email, { expiresInMs = 30 * 24 * 60 * 60 * 1000 } = {}) {
   const expiresAt = Date.now() + expiresInMs;
   const payload = `${email}:${expiresAt}`;
+  const signature = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('hex');
+  return Buffer.from(`${payload}:${signature}`).toString('base64url');
+}
+
+// api/_auth.jsのcreateSessionToken()と同じ組み立て方(新形式、4パート)。
+// issuedAtを指定して任意の発行時刻のトークンを作れるようにするため、
+// (Date.now()固定の)本物のcreateSessionToken()ではなくここで複製する。
+function makeNewFormatToken(email, issuedAt, { expiresInMs = 30 * 24 * 60 * 60 * 1000 } = {}) {
+  const expiresAt = issuedAt + expiresInMs;
+  const payload = `${email}:${issuedAt}:${expiresAt}`;
   const signature = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('hex');
   return Buffer.from(`${payload}:${signature}`).toString('base64url');
 }
@@ -76,4 +89,50 @@ test('Price ID環境変数が1つ欠けていても、セッション再チェ�
   } finally {
     errorMock.mock.restore();
   }
+});
+
+test('旧形式トークン(issuedAtなし)は、password:{email}が存在していても無効化チェックをスキップしそのまま通る', async () => {
+  // 旧形式はissuedAtを持たないため、パスワードが変更されていても
+  // (=password:{email}.updatedAtが存在しても)authenticate()はこの比較自体を
+  // 行わない(切り替え直後に既存ユーザー全員がログアウトされないための後方互換)。
+  await setPasswordRecord(EMAIL, 'dummy-hash-not-checked-here');
+
+  const res = fakeRes();
+  const email = await requireAuth(reqWithToken(makeToken(EMAIL)), res);
+
+  assert.equal(email, EMAIL);
+  assert.equal(res.statusCode, null);
+});
+
+test('新形式トークンは、issuedAtがpassword:{email}.updatedAtより前だと401になる(パスワード変更後に無効化される)', async () => {
+  await setPasswordRecord(EMAIL, 'dummy-hash-not-checked-here');
+  const { updatedAt } = await getPasswordRecord(EMAIL);
+
+  const tokenIssuedBeforeChange = makeNewFormatToken(EMAIL, updatedAt - 1000);
+
+  const res = fakeRes();
+  const email = await requireAuth(reqWithToken(tokenIssuedBeforeChange), res);
+
+  assert.equal(email, null);
+  assert.equal(res.statusCode, 401);
+});
+
+test('新形式トークンは、issuedAtがpassword:{email}.updatedAtと同時刻、または後に発行されたものなら通る(境界は">"であって">="ではない)', async () => {
+  await setPasswordRecord(EMAIL, 'dummy-hash-not-checked-here');
+  const { updatedAt } = await getPasswordRecord(EMAIL);
+
+  // 同時刻(updatedAt > issuedAtがfalse)。設定直後に発行する新トークンが
+  // 自分自身を誤って弾かないことを確認する(reset-password成功時の想定順序)。
+  const tokenAtSameInstant = makeNewFormatToken(EMAIL, updatedAt);
+  const sameInstantRes = fakeRes();
+  const sameInstantEmail = await requireAuth(reqWithToken(tokenAtSameInstant), sameInstantRes);
+  assert.equal(sameInstantEmail, EMAIL);
+  assert.equal(sameInstantRes.statusCode, null);
+
+  // 変更直後に発行されたトークン(issuedAtが明確に後)。
+  const tokenIssuedAfterChange = makeNewFormatToken(EMAIL, updatedAt + 1000);
+  const afterRes = fakeRes();
+  const afterEmail = await requireAuth(reqWithToken(tokenIssuedAfterChange), afterRes);
+  assert.equal(afterEmail, EMAIL);
+  assert.equal(afterRes.statusCode, null);
 });

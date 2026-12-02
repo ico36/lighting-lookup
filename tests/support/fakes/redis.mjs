@@ -43,6 +43,15 @@ async function get(key) {
   return strings.has(key) ? strings.get(key) : null;
 }
 
+// lib/passwordReset.jsのconsumePasswordResetToken()が使う。読み出しと削除を
+// 1手で行う(本物のUpstash/RedisのGETDELと同じ)。存在しないキーはnull。
+async function getdel(key) {
+  const value = strings.has(key) ? strings.get(key) : null;
+  strings.delete(key);
+  ttls.delete(key);
+  return value;
+}
+
 // lib/contractStats.js の buildActiveContractPrefectureStats() が
 // company:{email} をまとめて読むために使う。本物の@upstash/redisと同じく、
 // 存在しないキーはnullとして返す(配列の長さはkeysと同じ)。
@@ -224,7 +233,7 @@ function pipeline() {
 }
 
 export const redis = {
-  get, set, incr, expire, del, rpush, lrange, zadd, zrem, zcard, zrange, scan, pipeline, mget,
+  get, getdel, set, incr, expire, del, rpush, lrange, zadd, zrem, zcard, zrange, scan, pipeline, mget,
   sadd, srem, smembers, scard,
 };
 
