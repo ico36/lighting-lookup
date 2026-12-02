@@ -1,7 +1,10 @@
 // api/stats/login.js
-// 経営統計ページ(stats.ma-system.co.jp)専用のOTPログインAPI。
-// action(request-otp / verify-otp)で処理を分岐する。api/login.js(照明サーチ本体)と
-// 同じ構造だが、以下の点が異なる:
+// 経営統計ページ(stats.ma-system.co.jp)専用の確認コード(OTP)ログインAPI。
+// action(request-otp / verify-otp)で処理を分岐する。
+//
+// 【照明サーチ本体との関係】照明サーチ本体のログイン(api/login.js)は
+// メール+パスワード方式に移行済みだが、この統計ページのログインは移行対象外で、
+// 確認コード方式のまま変更していない。以下はOTP方式としての設計メモ:
 //
 //   - 契約の有効性ではなく、許可リスト(STATS_VIEWER_EMAILS、lib/statsViewers.js)を見る。
 //   - 【許可リストに無いアドレスにはコードを送らないが、応答は常に同じ形にする】
@@ -10,9 +13,8 @@
 //     必ず同じタイミングで設定する。ここで分岐すると、短時間に連続リクエストした
 //     ときの応答(2回目が429になるかどうか)の違いから、そのアドレスが許可リストに
 //     あるかどうかが外部から分かってしまうため。
-//   - OTPの保存(lib/otp.js)はnamespace:'stats-otp'を使い、照明サーチ本体の
-//     ログイン(namespace指定なし="otp")とクールダウン・試行回数カウンタが
-//     独立する(お互いに影響しない)。
+//   - OTPの保存(lib/otp.js)はnamespace:'stats-otp'を使う(照明サーチ本体は
+//     パスワード方式のためこのnamespaceを使わず、互いに影響しない)。
 //   - セッショントークンはapi/stats/_auth.jsのcreateStatsSessionToken()
 //     (STATS_SESSION_SECRET署名)を使う。本体のSESSION_SECRETは使わない。
 //

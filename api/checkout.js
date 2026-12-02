@@ -1070,8 +1070,8 @@ const SIGNUP_PLANS = Object.keys(PRICE_ID_ENV);
 // get-signup-plansにメールアドレスが渡されたときだけ、早期割引・回数2倍の対象
 // (新規かどうか)を判定するためStripeへ照会する(handleGetSignupPlans参照)。
 // 任意のメールアドレスの契約有無を無制限に照会できてしまうことを防ぐため、
-// api/login.jsのOTP発行(OTP_REQUEST_LIMIT_IP/OTP_REQUEST_WINDOW_SECONDS)と
-// 同じ考え方・同じ値でIP単位のレート制限をかける。
+// IP単位のレート制限をかける(値は旧OTP方式のrequest-otp発行制限だった頃と同じ、
+// 「普通に使っていて到達しない」程度まで緩めたもの)。
 const SIGNUP_PLANS_LOOKUP_LIMIT_IP = 40;
 const SIGNUP_PLANS_LOOKUP_WINDOW_SECONDS = 60 * 60; // 1時間
 
@@ -1129,7 +1129,7 @@ async function handleGetSignupPlans(req, res) {
 
     if (hasValidEmail) {
       // 任意のメールアドレスの契約有無を無制限に照会できてしまうことを防ぐため、
-      // api/login.jsのOTP発行と同じ方式でIP単位のレート制限をかける。
+      // IP単位のレート制限をかける(lib/rateLimit.jsのcheckRateLimit()、呼ぶたびに数える方式)。
       const ip = getClientIp(req);
       const ipOk = await checkRateLimit(
         redisKey('ratelimit', 'signup-plans-lookup', 'ip', ip),

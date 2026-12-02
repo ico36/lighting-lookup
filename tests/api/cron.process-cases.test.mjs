@@ -15,7 +15,7 @@
 // api/cron/process-cases.js の `../../lib/redis` をフェイクへ差し替え済み
 // (tests/support/loader.mjs)。これが無いと非管理者メールでの
 // getSubscriptionStateCached() が実クライアントへの接続を試み、テストごとに
-// 数秒かかる(tests/api/login.verify-otp.test.mjsの既存コメント参照)。
+// 数秒かかる(tests/api/login.test.mjsのADMIN_EMAILSのテストに実例あり)。
 
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';

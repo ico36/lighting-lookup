@@ -2,8 +2,8 @@
 // lib/welcomeEmail.js の sendWelcomeEmail()(Resend送信の内容)と
 // maybeSendWelcomeEmail()(送信条件・重複防止)の単体テスト。
 //
-// sendWelcomeEmail()のResend呼び出しはlib/otpMail.jsと同じ方針で、Node組み込みの
-// グローバルfetch自体をこのテストの中だけスタブに差し替える(afterEachで必ず元に戻す)。
+// sendWelcomeEmail()のResend呼び出しは、Node組み込みのグローバルfetch自体をこの
+// テストの中だけスタブに差し替えて検証する(afterEachで必ず元に戻す)。
 // maybeSendWelcomeEmail()のStripe呼び出し(customers.list/subscriptions.list/
 // prices.retrieve)はフェイクStripe、送信済みフラグ・ロックはフェイクRedisを使う。
 

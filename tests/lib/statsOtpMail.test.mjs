@@ -1,5 +1,5 @@
 // tests/lib/statsOtpMail.test.mjs
-// lib/statsOtpMail.js の sendStatsOtpEmail() の分岐網羅。tests/lib/otpMail.test.mjsと
+// lib/statsOtpMail.js の sendStatsOtpEmail() の分岐網羅。tests/lib/welcomeEmail.test.mjsと
 // 同じ構造(globalThis.fetch自体をスタブに差し替える)。
 
 import { test, beforeEach, afterEach } from 'node:test';

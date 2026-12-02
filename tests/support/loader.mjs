@@ -63,8 +63,9 @@ const COMPANY_JS = path.join(REPO_ROOT, 'api', 'company.js');
 // lib/subscription.js が読む `./redis`(subcheck:{version}:{email}キャッシュの
 // 読み書き)も同じフェイクへ。ここを差し替えないと、非管理者メールで
 // getSubscriptionStateCached()を呼ぶテストが実クライアント(KV_REST_API_URL/TOKEN
-// 未設定)へ実際にfetchを試み、失敗するまで数秒かかる(tests/api/login.verify-otp.
-// test.mjsのコメント「管理者アカウントを使う理由」に既存の実例あり)。
+// 未設定)へ実際にfetchを試み、失敗するまで数秒かかる(管理者アカウントを使えば
+// getSubscriptionStateCached()がStripe/Redisどちらにも触れず即答するため回避できる。
+// tests/api/login.test.mjsのADMIN_EMAILSのテストに実例あり)。
 // process-cases.jsの自動失注は解約済み/顧客なし=非管理者が主題のため、この回避策が
 // 使えず、フェイク化が必須になった。
 const LIB_SUBSCRIPTION_JS = path.join(REPO_ROOT, 'lib', 'subscription.js');
@@ -219,15 +220,6 @@ export async function resolve(specifier, context, nextResolve) {
     const parentPath = fileURLToPath(context.parentURL);
     if (parentPath === CRON_PROCESS_CASES_JS) {
       return { url: new URL('redis.mjs', FAKES_DIR).href, shortCircuit: true };
-    }
-  }
-
-  // 2f. api/login.js が読む `../lib/otpMail` をフェイクへ。Resendへ実際に
-  // 送信させず、送信内容の記録・送信失敗の模擬をテストから行えるようにする。
-  if (specifier === '../lib/otpMail' && context.parentURL) {
-    const parentPath = fileURLToPath(context.parentURL);
-    if (parentPath === LOGIN_JS) {
-      return { url: new URL('otpMail.mjs', FAKES_DIR).href, shortCircuit: true };
     }
   }
 

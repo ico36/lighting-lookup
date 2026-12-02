@@ -18,8 +18,8 @@ Anthropic API（Claude + web_search ツール） / Stripe / Upstash Redis / Verc
 
 - **フロントエンド**: `public/index.html` 一枚に HTML/CSS/JS がすべて入っている。ビルドステップなし、フレームワークなし（vanilla JS SPA）。npmパッケージはフロントには使わない。
 - **API**: `api/` 直下のファイルがそのままVercel Serverless Functionsとしてzero-config公開される（Next.jsではない）。`api/_auth.js` のようにアンダースコア始まりのファイルは公開エンドポイントにならない共通ヘルパー用の命名規則。
-- **認証**: メールアドレス＋Stripeサブスク状態のその場確認（`api/login.js`）。ログイン成功でHMAC署名付きセッショントークン（有効期限30日）を発行し、以後は `Authorization: Bearer <token>` で送信。検証は `api/_auth.js` の `requireAuth()` を各APIの先頭で呼ぶ。
-- **DB**: Upstash Redis（`@upstash/redis`）。ログインのレート制限・自社情報・会員番号・OTP・ウェルカムメール送信済み・経営統計の「現在有効」SET/週次スナップショットなど、用途は機能追加とともに増えている（網羅的な列挙はしない。各`lib/*.js`の冒頭コメントに個別のキーの説明がある）。
+- **認証**: メールアドレス＋パスワード（`api/login.js`、`lib/password.js`でbcryptハッシュ照合）＋Stripeサブスク状態のその場確認。パスワードの設定・再設定は`api/forgot-password.js`（要求、常に同じ応答で契約有無を漏らさない）→`api/reset-password.js`（確定、成功時はそのままログイン済みにする）で行い、トークンは`lib/passwordReset.js`が発行・検証する（`purpose:'initial'`=初回設定7日間、`'reset'`=再設定1時間）。新規契約者にはウェルカムメール（`lib/welcomeEmail.js`）に初回設定リンクを載せる。ログイン成功でHMAC署名付きセッショントークン（issuedAt付き、有効期限30日）を発行し、以後は `Authorization: Bearer <token>` で送信。検証は `api/_auth.js` の `requireAuth()` を各APIの先頭で呼び、パスワード変更後に発行された古いトークン（issuedAtがパスワード変更時刻より前のもの）を無効化する。経営統計ページ（後述）は対象外で、確認コード方式のまま別の認証系（`api/stats/_auth.js`）を使う。
+- **DB**: Upstash Redis（`@upstash/redis`）。ログインのレート制限・パスワードハッシュ・パスワード設定・再設定トークン・自社情報・会員番号・経営統計ページ用の確認コード（OTP）・ウェルカムメール送信済み・経営統計の「現在有効」SET/週次スナップショットなど、用途は機能追加とともに増えている（網羅的な列挙はしない。各`lib/*.js`の冒頭コメントに個別のキーの説明がある）。
 - **ファイル保存**: Vercel Blob（`@vercel/blob`）。現状の用途はロゴ画像のみ（`api/company-logo.js`）。
 - **Vercelプラン**: 2026-11-01にHobbyからProへ移行済み。Serverless Functionの**12個上限は無くなった**。Hobby時代はこの上限のために「新規APIエンドポイントを増やさず既存ファイルに機能を相乗りさせる」という設計判断を複数の箇所でしていた（`lib/ownerDeletion.js`、`api/company.js`、`api/info/[type].js`、`api/cron/process-cases.js` 等のコメント参照）。これらのコメントは移行前の制約を理由にしたものなので、新規APIファイルを追加するかどうかの判断では**この上限はもう考慮しなくてよい**（既存コメントの文言はまだ更新していない箇所がある）。
 

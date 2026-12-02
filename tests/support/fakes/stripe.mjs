@@ -210,11 +210,10 @@ function defaultPrice(id) {
       // （api/checkout.js の設計判断・Obsidianログ参照）。
       unit_amount: 19800,
       currency: 'jpy',
-      // search_limitは実値(1000)ではなく意図的に-1(無制限)のまま。
-      // tests/api/login.request-otp.test.mjs の seedUnlimitedPlanSubscription() が
-      // 「上限無制限のプランならisCountable()が早期にfalseを返しredisに触れない」
-      // という無制限動作そのものの確認にこのPriceを使っているため、実値に揃えると
-      // その検証内容が壊れる。
+      // search_limitは実値(1000)ではなく意図的に-1(無制限)のまま。実際のプロプランが
+      // 無制限であることをそのまま反映した値で、これを実値に揃えると「上限無制限の
+      // プランならisCountable()が早期にfalseを返しredisに触れない」という無制限動作に
+      // 依拠している各テスト(アップグレード後のプラン表示・quota関連の検証など)が壊れる。
       metadata: { plan: 'pro', search_limit: '-1', case_limit: '-1', retention_days: '-1' },
       product: { id: 'prod_pro', name: 'プロプラン' },
     },
