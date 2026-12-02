@@ -107,6 +107,19 @@ const LIB_SIGNUP_CUSTOMER_CLEANUP_JS = path.join(REPO_ROOT, 'lib', 'signupCustom
 // 対応する。lib/welcomeEmail.js自体は本物のまま読み込む。
 const LIB_WELCOME_EMAIL_JS = path.join(REPO_ROOT, 'lib', 'welcomeEmail.js');
 
+// lib/passwordReset.js が読む `./redis`(pwreset:token:*/pwreset:active:*の
+// 読み書き)も同じフェイクへ。lib/welcomeEmail.jsがウェルカムメールの初回設定
+// リンク発行のために呼ぶため、ここをフェイクにしないとlib/welcomeEmail.jsの
+// テストが実Redisクライアントに触れてしまう。lib/passwordReset.js自体は
+// 本物のまま読み込む。
+const LIB_PASSWORD_RESET_JS = path.join(REPO_ROOT, 'lib', 'passwordReset.js');
+
+// lib/passwordStore.js が読む `./redis`(password:{email}の読み書き)も同じフェイクへ。
+// lib/welcomeEmail.jsがpassword:{email}の有無を見てウェルカムメールの文面を
+// 出し分けるために呼ぶ。api/_auth.js・api/login.js・api/reset-password.jsからも
+// 呼ばれるが、現時点でテストから到達するのはlib/welcomeEmail.js経由のみ。
+const LIB_PASSWORD_STORE_JS = path.join(REPO_ROOT, 'lib', 'passwordStore.js');
+
 // lib/contractStats.js が読む `./redis`(contract-status:activeのSET操作)も同じ
 // フェイクへ。`./subscription`はルール1(Stripe)経由で、`./ownerDeletion`経由の
 // OWNER_DELETION_SCHEDULE_KEYは定数のみ(ownerDeletion.js自体は本物のまま読み込む)
@@ -163,6 +176,8 @@ export async function resolve(specifier, context, nextResolve) {
       parentPath === LIB_MEMBER_NO_JS ||
       parentPath === LIB_SIGNUP_CUSTOMER_CLEANUP_JS ||
       parentPath === LIB_WELCOME_EMAIL_JS ||
+      parentPath === LIB_PASSWORD_RESET_JS ||
+      parentPath === LIB_PASSWORD_STORE_JS ||
       parentPath === LIB_CONTRACT_STATS_JS ||
       parentPath === LIB_STATS_SNAPSHOTS_JS ||
       parentPath === LIB_STATS_WEEKLY_EMAIL_JS
