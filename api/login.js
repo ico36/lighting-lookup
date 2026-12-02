@@ -15,6 +15,7 @@ import crypto from 'crypto';
 import { redisKey } from '../lib/redis';
 import { getClientIp, checkRateLimit } from '../lib/rateLimit';
 import { isAdminEmail } from '../lib/adminEmails';
+import { createSessionToken } from './_auth';
 import { checkActiveSubscriptionLive, getSubscriptionStateCached } from '../lib/subscription';
 import { readQuota } from '../lib/quota';
 import { getTosConsent, isTosConsentCurrent, detectAndRecordCheckoutConsent } from '../lib/legalConsent';
@@ -33,10 +34,10 @@ import {
 } from '../lib/otp';
 import { sendOtpEmail } from '../lib/otpMail';
 
-const SESSION_DURATION_SECONDS = 60 * 60 * 24 * 30; // セッション有効期間: 30日
-// トークン自体はこの期間有効なままだが、requireAuth()側でStripeサブスク状態を
-// 定期的に再チェックしているため、解約後は最大1時間程度でアクセスできなくなる
-// (lib/subscription.js の SUBSCRIPTION_CACHE_TTL_SECONDS 参照)。
+// セッショントークン(30日有効、発行はapi/_auth.jsのcreateSessionToken())自体はこの期間
+// 有効なままだが、requireAuth()側でStripeサブスク状態を定期的に再チェックしているため、
+// 解約後は最大1時間程度でアクセスできなくなる(lib/subscription.js の
+// SUBSCRIPTION_CACHE_TTL_SECONDS 参照)。
 
 // 総当たり対策はverify-otp側のレート制限(下のOTP_VERIFY_LIMIT_*)が担うため、
 // 発行側は「普通に使っていて到達しない」程度まで緩めてある。
@@ -55,17 +56,6 @@ function isValidEmail(email) {
 
 function normalizeEmail(email) {
   return email.trim().toLowerCase();
-}
-
-// email + 有効期限をSESSION_SECRETで署名した簡易トークンを発行
-function createSessionToken(email) {
-  const expiresAt = Date.now() + SESSION_DURATION_SECONDS * 1000;
-  const payload = `${email}:${expiresAt}`;
-  const signature = crypto
-    .createHmac('sha256', process.env.SESSION_SECRET)
-    .update(payload)
-    .digest('hex');
-  return Buffer.from(`${payload}:${signature}`).toString('base64url');
 }
 
 // OTPのハッシュ(HMAC-SHA256のhex、常に64文字)同士の比較。長さは常に一致する前提だが、

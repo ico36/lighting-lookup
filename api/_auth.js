@@ -5,11 +5,49 @@
 
 import crypto from 'crypto';
 import { getSubscriptionStateCached } from '../lib/subscription';
+import { getPasswordRecord } from '../lib/passwordStore';
+
+const SESSION_DURATION_SECONDS = 60 * 60 * 24 * 30; // セッション有効期間: 30日
+
+function signPayload(payload) {
+  return crypto.createHmac('sha256', process.env.SESSION_SECRET).update(payload).digest('hex');
+}
+
+function timingSafeEqualHex(a, b) {
+  const bufA = Buffer.from(a, 'hex');
+  const bufB = Buffer.from(b, 'hex');
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
 
 /**
- * トークンを検証し、有効なら email を返す。無効なら null を返す。
+ * email + 発行時刻 + 有効期限をSESSION_SECRETで署名したセッショントークンを発行する。
+ * パスワードログイン方式への移行(issuedAtの追加)に伴い新設。api/login.js・
+ * api/reset-password.jsの両方がこれを呼ぶ(トークン発行を1箇所に集約する)。
  */
-export function verifySessionToken(token) {
+export function createSessionToken(email) {
+  const issuedAt = Date.now();
+  const expiresAt = issuedAt + SESSION_DURATION_SECONDS * 1000;
+  const payload = `${email}:${issuedAt}:${expiresAt}`;
+  const signature = signPayload(payload);
+  return Buffer.from(`${payload}:${signature}`).toString('base64url');
+}
+
+/**
+ * トークンを復号し、{ email, issuedAt } を返す。無効なら null。
+ *
+ * 【新形式(4パート: email:issuedAt:expiresAt:signature)】createSessionToken()が
+ * 発行する現行形式。issuedAtを持つため、authenticate()はパスワード変更後に
+ * 発行された古いトークンかどうかを判定できる。
+ *
+ * 【旧形式(3パート: email:expiresAt:signature)】パスワードログイン方式への切り替え前
+ * (OTPログイン時代)に発行されたトークン。issuedAtを持たないため、ここではissuedAt: null
+ * を返し、authenticate()側でパスワード変更後の無効化チェックそのものをスキップする。
+ * 署名検証・有効期限(30日)チェック自体は通常どおり行うため、切り替えデプロイの瞬間に
+ * 既存ユーザーの手元のトークンを無効化してしまう(全員ログアウトされる)事態を避ける
+ * ための意図的な後方互換。新形式へは、次にログインするか・パスワードを設定した時点で
+ * 自然に切り替わる(最長でも旧トークンの発行から30日で旧形式は無くなる)。
+ */
+export function decodeSessionToken(token) {
   if (!token || typeof token !== 'string') return null;
 
   let decoded;
@@ -20,32 +58,41 @@ export function verifySessionToken(token) {
   }
 
   const parts = decoded.split(':');
-  if (parts.length !== 3) return null;
 
-  const [email, expiresAtStr, signature] = parts;
-  const expiresAt = Number(expiresAtStr);
-  if (!email || !expiresAt || !signature) return null;
+  if (parts.length === 4) {
+    const [email, issuedAtStr, expiresAtStr, signature] = parts;
+    const issuedAt = Number(issuedAtStr);
+    const expiresAt = Number(expiresAtStr);
+    if (!email || !issuedAt || !expiresAt || !signature) return null;
+    if (Date.now() > expiresAt) return null;
 
-  // 有効期限チェック
-  if (Date.now() > expiresAt) return null;
+    const payload = `${email}:${issuedAtStr}:${expiresAtStr}`;
+    if (!timingSafeEqualHex(signPayload(payload), signature)) return null;
 
-  // 署名チェック（login.js発行時と同じ計算をして一致するか確認）
-  const payload = `${email}:${expiresAtStr}`;
-  const expectedSignature = crypto
-    .createHmac('sha256', process.env.SESSION_SECRET)
-    .update(payload)
-    .digest('hex');
-
-  const sigBuffer = Buffer.from(signature, 'hex');
-  const expectedBuffer = Buffer.from(expectedSignature, 'hex');
-  if (
-    sigBuffer.length !== expectedBuffer.length ||
-    !crypto.timingSafeEqual(sigBuffer, expectedBuffer)
-  ) {
-    return null;
+    return { email, issuedAt };
   }
 
-  return email;
+  if (parts.length === 3) {
+    const [email, expiresAtStr, signature] = parts;
+    const expiresAt = Number(expiresAtStr);
+    if (!email || !expiresAt || !signature) return null;
+    if (Date.now() > expiresAt) return null;
+
+    const payload = `${email}:${expiresAtStr}`;
+    if (!timingSafeEqualHex(signPayload(payload), signature)) return null;
+
+    return { email, issuedAt: null };
+  }
+
+  return null;
+}
+
+/**
+ * トークンを検証し、有効なら email を返す。無効なら null を返す。
+ * 新形式・旧形式どちらも受理する(decodeSessionToken()参照)。
+ */
+export function verifySessionToken(token) {
+  return decodeSessionToken(token)?.email ?? null;
 }
 
 /**
@@ -68,9 +115,9 @@ async function authenticate(req, res) {
     ? authHeader.slice('Bearer '.length)
     : null;
 
-  let email;
+  let decoded;
   try {
-    email = verifySessionToken(token);
+    decoded = decodeSessionToken(token);
   } catch (err) {
     // SESSION_SECRET未設定・破損など設定不備が主な原因。詳細はログのみに残し、
     // クライアントには一貫したJSON形式のエラーのみ返す（生の500ページを防ぐ）。
@@ -79,9 +126,23 @@ async function authenticate(req, res) {
     return null;
   }
 
-  if (!email) {
+  if (!decoded) {
     res.status(401).json({ error: 'ログインが必要です' });
     return null;
+  }
+
+  const { email, issuedAt } = decoded;
+
+  // パスワード変更後に発行し直された後の古いトークンを無効化する(他端末の強制ログアウト)。
+  // issuedAtが無い(旧形式=OTPログイン時代に発行されたトークン)場合はこのチェック自体を
+  // 行わない(decodeSessionToken()のコメント参照。切り替え直後に既存ユーザー全員が
+  // ログアウトされるのを避けるための意図的な措置)。
+  if (issuedAt !== null) {
+    const passwordRecord = await getPasswordRecord(email);
+    if (passwordRecord && passwordRecord.updatedAt > issuedAt) {
+      res.status(401).json({ error: '認証エラーが発生しました' });
+      return null;
+    }
   }
 
   const { active, limits, period, campaign } = await getSubscriptionStateCached(email);

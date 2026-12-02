@@ -8,6 +8,7 @@
   "dependencies": {
     "stripe": "^17.0.0",
     "@upstash/redis": "^1.34.0",
-    "@vercel/blob": "^2.6.1"
+    "@vercel/blob": "^2.6.1",
+    "bcryptjs": "^3.0.3"
   }
 }
