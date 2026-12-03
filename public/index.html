@@ -308,6 +308,16 @@
   .btn-primary:hover { opacity: 0.85; }
   .btn-primary:disabled { opacity: 0.4; cursor: not-allowed; }
 
+  /* note-inputでEnter→#search-btnまでスクロール後に注意を引くための点滅 */
+  .flash { animation: flash .9s ease-out 3; }
+  @keyframes flash {
+    0% { box-shadow: 0 0 0 0 rgba(255,111,89,.9); }
+    100% { box-shadow: 0 0 0 14px rgba(255,111,89,0); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .flash { animation: none; outline: 3px solid #ff6f59; }
+  }
+
   .divider {
     display: flex;
     align-items: center;
@@ -719,7 +729,7 @@
     border-radius: 8px;
     padding: 12px 14px;
     color: var(--text);
-    font-size: 14px;
+    font-size: 16px;
     font-family: inherit;
     outline: none;
     resize: vertical;
@@ -1535,7 +1545,7 @@
 
   <div class="input-card">
     <div class="section-label">追加キーワード（任意）</div>
-    <textarea class="note-input" id="note-input" placeholder="例：防水対応が必要／屋外用／明るさ重視／色温度は電球色希望　など" onblur="saveAdditionalKeywordOnBlur()"></textarea>
+    <textarea class="note-input" id="note-input" enterkeyhint="done" placeholder="例：防水対応が必要／屋外用／明るさ重視／色温度は電球色希望　など" onblur="saveAdditionalKeywordOnBlur()"></textarea>
     <div style="font-size:12px;color:var(--text2);margin-top:6px;">設置場所や希望条件を入力すると、検索結果の精度が上がります</div>
   </div>
 
@@ -7835,7 +7845,31 @@ zone.addEventListener('drop', e => {
 
 // Enter key
 document.getElementById('model-input').addEventListener('keydown', e => {
+  // IME変換確定のEnterはkey==='Enter'かつisComposing===trueで届く(Mac等)。
+  // ここで弾かないと変換確定と同時に検索が走ってしまう。
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === 'Enter') doSearch();
+});
+
+// note-inputでEnter(改行)が入力されたら、改行せずに#search-btnまで画面を戻して
+// 注意を引く。doSearch()は呼ばない(あくまでボタンへ誘導するだけ)。
+// IME変換確定時はkeydownのkey==='Enter'と違い、このinputTypeが来ないことを
+// 実機(iOS18/Mac Chrome系)で確認済みのため、beforeinputで判定する。
+document.getElementById('note-input').addEventListener('beforeinput', e => {
+  if (e.inputType !== 'insertLineBreak' && e.inputType !== 'insertParagraph') return;
+  e.preventDefault();
+  const noteInput = document.getElementById('note-input');
+  noteInput.blur();
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  setTimeout(() => {
+    const btn = document.getElementById('search-btn');
+    btn.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center' });
+    setTimeout(() => {
+      btn.classList.remove('flash');
+      void btn.offsetWidth;
+      btn.classList.add('flash');
+    }, 450);
+  }, 250);
 });
 </script>
 </body>
