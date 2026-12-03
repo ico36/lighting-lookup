@@ -2125,6 +2125,23 @@ function togglePasswordVisibility(inputId, btn) {
   btn.textContent = showing ? '表示' : '非表示';
 }
 
+// Credential Management API(navigator.credentials.store())での明示的なパスワード保存。
+// iOS Safari(WebKit)は2026-12時点で未対応なので効果が無く、window.PasswordCredentialの
+// 有無で判定して対応ブラウザ(Chrome/Android等)でだけ試す。失敗(ユーザーが保存を拒否した
+// 場合を含む)は無視してよい(あくまで保存の「きっかけ」で、ログイン自体の成否には関係ない)。
+// formIdの要素はusername/current-password・new-passwordのautocomplete属性を持つ入力を
+// 含む<form>であること。呼び出し側は、この呼び出しが終わるまでフォームの非表示・値クリア・
+// ページ遷移を行わないこと(フォームの現在値を読むため)。
+async function tryStorePasswordCredential(formId) {
+  if (!window.PasswordCredential) return;
+  try {
+    const form = document.getElementById(formId);
+    await navigator.credentials.store(new PasswordCredential(form));
+  } catch (err) {
+    // 無視してよい(上記コメント参照)
+  }
+}
+
 async function handleLoginSubmit() {
   const email = document.getElementById('login-email-input').value.trim();
   const password = document.getElementById('login-password-input').value;
@@ -2171,8 +2188,13 @@ async function handleLoginSubmit() {
       }
 
       localStorage.setItem('session_token', data.token);
-      updateQuota(data.quota);
-      await checkCompanyAndRoute();
+      await tryStorePasswordCredential('login-form-step');
+      // DOM切り替え(checkCompanyAndRoute())ではなくページ自体を再読み込みする。
+      // クエリ・ハッシュ無しのトップに遷移すれば、起動時のDOMContentLoadedが
+      // localStorageのsession_tokenを見つけてcheckCompanyAndRoute()へ進む(下記参照)。
+      // 実ページ遷移を経由することで、iOS Safari(Credential Management API未対応)でも
+      // パスワード保存プロンプトが出やすくなる。
+      window.location.replace(window.location.pathname);
 
     } catch (err) {
       showError(errorEl, '通信エラーが発生しました。もう一度お試しください。');
@@ -2433,9 +2455,12 @@ async function submitResetPassword() {
 
       if (data.loggedIn) {
         localStorage.setItem('session_token', data.token);
-        updateQuota(data.quota);
-        document.getElementById('reset-password-gate').style.display = 'none';
-        await checkCompanyAndRoute();
+        await tryStorePasswordCredential('reset-password-form');
+        // handleLoginSubmit()と同じ理由(iOS SafariでCredential Management APIが
+        // 使えないこと)で、DOM切り替え(checkCompanyAndRoute())ではなくページを
+        // 再読み込みする。契約が確認できない(loggedIn:false)場合はこちらに来ず、
+        // 既存どおりshowResetPasswordSubscriptionInactive()の表示のまま遷移しない。
+        window.location.replace(window.location.pathname);
       } else {
         showResetPasswordSubscriptionInactive();
       }
