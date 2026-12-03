@@ -2,8 +2,8 @@
 // lib/welcomeEmail.js の sendWelcomeEmail()(Resend送信の内容)と
 // maybeSendWelcomeEmail()(送信条件・重複防止)の単体テスト。
 //
-// sendWelcomeEmail()のResend呼び出しはlib/otpMail.jsと同じ方針で、Node組み込みの
-// グローバルfetch自体をこのテストの中だけスタブに差し替える(afterEachで必ず元に戻す)。
+// sendWelcomeEmail()のResend呼び出しは、Node組み込みのグローバルfetch自体をこの
+// テストの中だけスタブに差し替えて検証する(afterEachで必ず元に戻す)。
 // maybeSendWelcomeEmail()のStripe呼び出し(customers.list/subscriptions.list/
 // prices.retrieve)はフェイクStripe、送信済みフラグ・ロックはフェイクRedisを使う。
 
@@ -13,6 +13,8 @@ import assert from 'node:assert/strict';
 import { sendWelcomeEmail, maybeSendWelcomeEmail } from '../../lib/welcomeEmail.js';
 import * as fakeStripe from '../support/fakes/stripe.mjs';
 import { __resetFakeRedis, redis, redisKey } from '../support/fakes/redis.mjs';
+import { setPasswordRecord } from '../../lib/passwordStore.js';
+import { hashPassword } from '../../lib/password.js';
 
 const REAL_FETCH = globalThis.fetch;
 const REAL_CONSOLE_ERROR = console.error;
@@ -56,10 +58,20 @@ function stubFetchError(status = 500) {
 
 // --- sendWelcomeEmail() 本体 ---
 
+// パスワード初回設定リンクのダミー値。sendWelcomeEmail()を直接呼ぶテストでは
+// maybeSendWelcomeEmail()を経由しないため、呼び出し側の責務として渡す
+// (渡さないと本文中の${passwordSetupUrl}が文字列"undefined"になってしまう)。
+const DUMMY_PASSWORD_SETUP_URL = 'https://lighting.ma-system.co.jp/?reset_token=test-token-abc';
+
 test('sendWelcomeEmail(): 件名・本文・from・reply_toを正しく組み立てる(テキストのみ、HTMLは作らない)', async () => {
   stubFetchOk();
 
-  await sendWelcomeEmail({ to: 'user@example.com', memberNoFormatted: 'LS-000001', planName: 'スタンダードプラン' });
+  await sendWelcomeEmail({
+    to: 'user@example.com',
+    memberNoFormatted: 'LS-000001',
+    planName: 'スタンダードプラン',
+    passwordSetupUrl: DUMMY_PASSWORD_SETUP_URL,
+  });
 
   assert.equal(fetchCalls.length, 1);
   assert.equal(fetchCalls[0].url, 'https://api.resend.com/emails');
@@ -72,6 +84,8 @@ test('sendWelcomeEmail(): 件名・本文・from・reply_toを正しく組み立
   assert.match(body.text, /会員番号：LS-000001/);
   assert.match(body.text, /ご契約プラン：スタンダードプラン/);
   assert.match(body.text, /ご登録メールアドレス：user@example\.com/);
+  assert.ok(body.text.includes(DUMMY_PASSWORD_SETUP_URL), 'パスワード設定リンクが本文に含まれる');
+  assert.match(body.text, /7日間/);
   assert.match(body.text, /ヘルプ：https:\/\/lighting\.ma-system\.co\.jp\/\?help/);
   assert.match(body.text, /利用規約：https:\/\/lighting\.ma-system\.co\.jp\/terms\.html/);
   assert.match(body.text, /プライバシーポリシー：https:\/\/lighting\.ma-system\.co\.jp\/privacy\.html/);
@@ -83,7 +97,12 @@ test('sendWelcomeEmail(): Resendがエラーを返したら例外を投げる', 
   stubFetchError(500);
 
   await assert.rejects(() =>
-    sendWelcomeEmail({ to: 'user@example.com', memberNoFormatted: 'LS-000001', planName: 'ライトプラン' })
+    sendWelcomeEmail({
+      to: 'user@example.com',
+      memberNoFormatted: 'LS-000001',
+      planName: 'ライトプラン',
+      passwordSetupUrl: DUMMY_PASSWORD_SETUP_URL,
+    })
   );
 });
 
@@ -93,7 +112,12 @@ test('sendWelcomeEmail(): fetch自体が失敗(タイムアウト等)しても�
   };
 
   await assert.rejects(() =>
-    sendWelcomeEmail({ to: 'user@example.com', memberNoFormatted: 'LS-000001', planName: 'ライトプラン' })
+    sendWelcomeEmail({
+      to: 'user@example.com',
+      memberNoFormatted: 'LS-000001',
+      planName: 'ライトプラン',
+      passwordSetupUrl: DUMMY_PASSWORD_SETUP_URL,
+    })
   );
 });
 
@@ -101,7 +125,12 @@ test('sendWelcomeEmail(): SUPPORT_EMAIL未設定ならreply_toを含めない', 
   delete process.env.SUPPORT_EMAIL;
   stubFetchOk();
 
-  await sendWelcomeEmail({ to: 'user@example.com', memberNoFormatted: 'LS-000001', planName: 'ライトプラン' });
+  await sendWelcomeEmail({
+    to: 'user@example.com',
+    memberNoFormatted: 'LS-000001',
+    planName: 'ライトプラン',
+    passwordSetupUrl: DUMMY_PASSWORD_SETUP_URL,
+  });
 
   const body = JSON.parse(fetchCalls[0].options.body);
   assert.ok(!('reply_to' in body));
@@ -148,6 +177,36 @@ test('maybeSendWelcomeEmail(): 有効な契約・会員番号ありなら送信�
   const body = JSON.parse(fetchCalls[0].options.body);
   assert.match(body.text, /会員番号：LS-000001/);
   assert.match(body.text, /ご契約プラン：スタンダードプラン/, 'StripeのProduct名を使う');
+});
+
+test('maybeSendWelcomeEmail(): password:{email}が無い場合、初回設定リンク(7日間)入りの本文で送る', async () => {
+  const email = 'no-password-yet@example.com';
+  wireSubscription({ email });
+  await redis.set(redisKey('ls_member_no', 'by_email', email), '1');
+  stubFetchOk();
+
+  const result = await maybeSendWelcomeEmail(email);
+
+  assert.deepEqual(result, { sent: true });
+  const body = JSON.parse(fetchCalls[0].options.body);
+  assert.match(body.text, /reset_token=/, 'パスワード設定用のトークンを含むリンクが本文にあるはず');
+  assert.match(body.text, /7日間/);
+  assert.doesNotMatch(body.text, /以前設定したパスワードでログインできます/);
+});
+
+test('maybeSendWelcomeEmail(): password:{email}が既にある場合(解約後の再契約など)は、新しいトークンを発行せず既存パスワードの案内に差し替える', async () => {
+  const email = 'already-has-password@example.com';
+  wireSubscription({ email });
+  await redis.set(redisKey('ls_member_no', 'by_email', email), '1');
+  await setPasswordRecord(email, await hashPassword('already-set-password'));
+  stubFetchOk();
+
+  const result = await maybeSendWelcomeEmail(email);
+
+  assert.deepEqual(result, { sent: true });
+  const body = JSON.parse(fetchCalls[0].options.body);
+  assert.doesNotMatch(body.text, /reset_token=/, '既にパスワードがある場合は新しいトークンを発行しないはず');
+  assert.match(body.text, /以前設定したパスワードでログインできます/);
 });
 
 test('maybeSendWelcomeEmail(): Product名が取れない場合はプラン識別子にフォールバックする', async () => {

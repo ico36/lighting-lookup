@@ -11,7 +11,7 @@
 // 実機確認が必要(デプロイ後に確認すること)。
 //
 // 【ウェルカムメールのResend送信】lib/welcomeEmail.jsのsendWelcomeEmail()はグローバル
-// fetchを直接呼ぶため、loader.mjsでは差し替えられない。tests/lib/otpMail.test.mjsと
+// fetchを直接呼ぶため、loader.mjsでは差し替えられない。tests/lib/welcomeEmail.test.mjsと
 // 同じ方式でglobalThis.fetch自体をこのテストの中だけスタブに差し替える
 // (afterEachで必ず元に戻す)。
 

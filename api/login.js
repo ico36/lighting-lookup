@@ -1,53 +1,29 @@
 // api/login.js
-// OTPログインAPI。action(request-otp / verify-otp)で処理を分岐する。
-// action未指定・不正な値はどちらの分岐にも該当させず400にする。
+// メール+パスワードによるログインAPI。
 //
 // 必要な環境変数:
-//   STRIPE_SECRET_KEY, KV_REST_API_URL, KV_REST_API_TOKEN, ADMIN_EMAILS, SESSION_SECRET,
-//   RESEND_API_KEY, MAIL_FROM
+//   KV_REST_API_URL, KV_REST_API_TOKEN, ADMIN_EMAILS, SESSION_SECRET
 //
 // Redisキー:
-//   ratelimit:otp-request:email:{email} / :ip:{ip}  ... request-otp のレート制限
-//   ratelimit:otp-verify:email:{email} / :ip:{ip}    ... verify-otp のレート制限
-//   otp:{email} / otp:attempts:{email} / otp:cooldown:{email} ... lib/otp.js 参照
+//   ratelimit:login:email:{email} / :ip:{ip} ... ログイン試行回数制限(下記参照)
+//   password:{email} ... lib/passwordStore.js 参照
 
-import crypto from 'crypto';
+import { getClientIp, isLoginAttemptLimited, recordLoginFailure, resetLoginAttempts } from '../lib/rateLimit';
 import { redisKey } from '../lib/redis';
-import { getClientIp, checkRateLimit } from '../lib/rateLimit';
 import { isAdminEmail } from '../lib/adminEmails';
-import { checkActiveSubscriptionLive, getSubscriptionStateCached } from '../lib/subscription';
+import { createSessionToken } from './_auth';
+import { getSubscriptionStateCached } from '../lib/subscription';
 import { readQuota } from '../lib/quota';
 import { getTosConsent, isTosConsentCurrent, detectAndRecordCheckoutConsent } from '../lib/legalConsent';
 import { assignMemberNoIfMissing, hasMemberNo } from '../lib/memberNo';
-import {
-  OTP_MAX_ATTEMPTS,
-  generateOtpCode,
-  hashOtpCode,
-  normalizeOtpCode,
-  storeOtp,
-  readOtp,
-  incrementOtpAttempts,
-  clearOtpState,
-  canResendOtp,
-  markOtpSent,
-} from '../lib/otp';
-import { sendOtpEmail } from '../lib/otpMail';
+import { getPasswordRecord } from '../lib/passwordStore';
+import { verifyPassword } from '../lib/password';
 
-const SESSION_DURATION_SECONDS = 60 * 60 * 24 * 30; // セッション有効期間: 30日
-// トークン自体はこの期間有効なままだが、requireAuth()側でStripeサブスク状態を
-// 定期的に再チェックしているため、解約後は最大1時間程度でアクセスできなくなる
-// (lib/subscription.js の SUBSCRIPTION_CACHE_TTL_SECONDS 参照)。
-
-// 総当たり対策はverify-otp側のレート制限(下のOTP_VERIFY_LIMIT_*)が担うため、
-// 発行側は「普通に使っていて到達しない」程度まで緩めてある。
-export const OTP_REQUEST_LIMIT_EMAIL = 10;
-export const OTP_REQUEST_LIMIT_IP = 40;
-const OTP_REQUEST_WINDOW_SECONDS = 60 * 60; // 1時間
-
-const OTP_VERIFY_LIMIT_EMAIL = 10;
-const OTP_VERIFY_WINDOW_EMAIL_SECONDS = 60 * 60 * 24; // 24時間
-const OTP_VERIFY_LIMIT_IP = 30;
-const OTP_VERIFY_WINDOW_IP_SECONDS = 60 * 60; // 1時間
+// 15分間に5回失敗したIP/メールアドレスをロックする。ky-form(lib/loginRateLimit.js)と
+// 同じ値。ロック判定はbcryptの照合より前に行い、ロック中は正しいパスワードでも
+// 照合自体を行わず429を返す。
+const LOGIN_LOCK_MAX_ATTEMPTS = 5;
+const LOGIN_LOCK_WINDOW_SECONDS = 60 * 15;
 
 function isValidEmail(email) {
   return typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
@@ -57,209 +33,74 @@ function normalizeEmail(email) {
   return email.trim().toLowerCase();
 }
 
-// email + 有効期限をSESSION_SECRETで署名した簡易トークンを発行
-function createSessionToken(email) {
-  const expiresAt = Date.now() + SESSION_DURATION_SECONDS * 1000;
-  const payload = `${email}:${expiresAt}`;
-  const signature = crypto
-    .createHmac('sha256', process.env.SESSION_SECRET)
-    .update(payload)
-    .digest('hex');
-  return Buffer.from(`${payload}:${signature}`).toString('base64url');
-}
-
-// OTPのハッシュ(HMAC-SHA256のhex、常に64文字)同士の比較。長さは常に一致する前提だが、
-// crypto.timingSafeEqualは長さ不一致だと例外を投げるため、api/_auth.jsと同じく
-// 念のため長さを確認してから渡す。
-function timingSafeEqualHex(a, b) {
-  const bufA = Buffer.from(a, 'hex');
-  const bufB = Buffer.from(b, 'hex');
-  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
-}
-
-// email形式を検証し、正規化した値を返す。不正ならその場で400を返してnullを返す
-// (呼び出し側は null なら return するだけでよい)。
-function getNormalizedEmailOrNull(req, res) {
-  const { email } = req.body || {};
-  if (!isValidEmail(email)) {
-    res.status(400).json({ error: 'メールアドレスの形式が正しくありません' });
-    return null;
-  }
-  return normalizeEmail(email);
-}
-
-async function handleRequestOtp(req, res) {
-  // 0. 設定チェック。ここで弾けばレート制限枠を消費させずに済む。
-  if (!process.env.RESEND_API_KEY || !process.env.MAIL_FROM) {
-    console.error('[login] RESEND_API_KEY または MAIL_FROM が未設定です');
-    return res.status(500).json({ error: 'サーバーエラーが発生しました' });
+export default async function handler(req, res) {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  // 1-2. メール形式チェック・正規化
-  const normalizedEmail = getNormalizedEmailOrNull(req, res);
-  if (!normalizedEmail) return;
+  const { email, password } = req.body || {};
+  if (!isValidEmail(email) || typeof password !== 'string' || password.length === 0) {
+    return res.status(400).json({ error: 'メールアドレスとパスワードを入力してください' });
+  }
 
-  // 3. レート制限(email/ipそれぞれ)
+  const normalizedEmail = normalizeEmail(email);
   const ip = getClientIp(req);
-  const emailOk = await checkRateLimit(
-    redisKey('ratelimit', 'otp-request', 'email', normalizedEmail),
-    OTP_REQUEST_LIMIT_EMAIL,
-    OTP_REQUEST_WINDOW_SECONDS
-  );
-  if (!emailOk) {
-    return res.status(429).json({ error: 'リクエストが多すぎます。しばらく時間をおいて再度お試しください' });
-  }
-  const ipOk = await checkRateLimit(
-    redisKey('ratelimit', 'otp-request', 'ip', ip),
-    OTP_REQUEST_LIMIT_IP,
-    OTP_REQUEST_WINDOW_SECONDS
-  );
-  if (!ipOk) {
-    return res.status(429).json({ error: 'リクエストが多すぎます。しばらく時間をおいて再度お試しください' });
+  const emailLockKey = redisKey('ratelimit', 'login', 'email', normalizedEmail);
+  const ipLockKey = redisKey('ratelimit', 'login', 'ip', ip);
+
+  // ロック判定はbcryptの照合より前に行う(ky-formのisLoginLocked()と同じ方針)。
+  if (
+    (await isLoginAttemptLimited(emailLockKey, LOGIN_LOCK_MAX_ATTEMPTS)) ||
+    (await isLoginAttemptLimited(ipLockKey, LOGIN_LOCK_MAX_ATTEMPTS))
+  ) {
+    return res.status(429).json({ error: 'しばらく時間をおいて再度お試しください' });
   }
 
-  // 4. クールダウン判定
-  if (!(await canResendOtp(normalizedEmail))) {
-    return res.status(429).json({ error: '前回の送信から時間が経っていません。しばらくお待ちください' });
+  // パスワード未設定(OTP時代からの既存契約者で移行メールをまだ開いていない・
+  // 一度も契約したことがないメールアドレスのいずれか)。この時点ではbcryptの
+  // 照合自体を行っていないため、ロックの記録(recordLoginFailure)も行わない
+  // (パスワードの当て推量ではないため)。
+  const passwordRecord = await getPasswordRecord(normalizedEmail);
+  if (!passwordRecord) {
+    return res.status(401).json({
+      code: 'PASSWORD_NOT_SET',
+      error: 'パスワードが未設定です。「パスワードを忘れた方」からメールを送ってください',
+    });
   }
 
-  // 5. 契約チェック(管理者はスキップ)。結果のlimits/period/campaignはここでは使わない
-  // (OTPモードのquotaはverify-otp成功時にgetSubscriptionStateCached()で別途取得するため)。
-  const admin = isAdminEmail(normalizedEmail);
-
-  if (!admin) {
-    let contractResult;
-    try {
-      contractResult = await checkActiveSubscriptionLive(normalizedEmail);
-    } catch (err) {
-      console.error('Stripe確認エラー:', err);
-      return res.status(500).json({ error: 'サーバーエラーが発生しました' });
-    }
-
-    if (!contractResult.customerFound) {
-      return res.status(403).json({
-        code: 'NO_CUSTOMER',
-        error: 'このメールアドレスに対応する契約が見つかりませんでした',
-      });
-    }
-    if (!contractResult.active) {
-      return res.status(403).json({
-        code: 'NO_ACTIVE_SUBSCRIPTION',
-        error: '有効なサブスクリプションが見つかりませんでした。お支払い状況をご確認ください',
-      });
-    }
-    // 新規契約者がCheckoutのconsent_collectionで既に同意済みなら、ログイン後の
-    // 確認ゲートを二重に出さないようここで検出・記録しておく(tos:{email}が
-    // 既にあれば何もしない)。失敗してもログイン自体は継続する
-    // (detectAndRecordCheckoutConsent()内で吸収済み)。
-    if (!isTosConsentCurrent(await getTosConsent(normalizedEmail))) {
-      await detectAndRecordCheckoutConsent(normalizedEmail);
-    }
+  const passwordMatches = await verifyPassword(password, passwordRecord.hash);
+  if (!passwordMatches) {
+    await recordLoginFailure(emailLockKey, LOGIN_LOCK_WINDOW_SECONDS);
+    await recordLoginFailure(ipLockKey, LOGIN_LOCK_WINDOW_SECONDS);
+    return res.status(401).json({ error: 'メールアドレスまたはパスワードが正しくありません' });
   }
 
-  // 6. 生成・保存・送信。adminフラグ・token・codeはレスポンスに含めない
-  // (未認証の相手に管理者かどうかを教えないため)。
-  const code = generateOtpCode();
-  const hash = hashOtpCode(normalizedEmail, code);
-  await storeOtp(normalizedEmail, hash);
-  await markOtpSent(normalizedEmail);
+  // 成功: メール単位の失敗カウントをリセットする。IP単位は消さない
+  // (同一IPを複数アカウントが共有し得るため、ky-formのresetLoginAttempts()と同じ)。
+  await resetLoginAttempts(emailLockKey);
 
-  try {
-    await sendOtpEmail({ to: normalizedEmail, code });
-  } catch (err) {
-    await clearOtpState(normalizedEmail);
-    console.error('[login] OTPメールの送信に失敗しました:', err.message);
-    return res.status(500).json({ error: 'サーバーエラーが発生しました' });
-  }
-
-  return res.status(200).json({ success: true, mode: 'otp' });
-}
-
-async function handleVerifyOtp(req, res) {
-  // 1. メール形式チェック・正規化
-  const normalizedEmail = getNormalizedEmailOrNull(req, res);
-  if (!normalizedEmail) return;
-
-  // 2. IP単位の検証制限(emailの実在有無に関わらず先にかける)
-  const ip = getClientIp(req);
-  const ipOk = await checkRateLimit(
-    redisKey('ratelimit', 'otp-verify', 'ip', ip),
-    OTP_VERIFY_LIMIT_IP,
-    OTP_VERIFY_WINDOW_IP_SECONDS
-  );
-  if (!ipOk) {
-    return res.status(429).json({ error: '検証の試行回数が多すぎます。しばらく時間をおいて再度お試しください' });
-  }
-
-  // 3. コードの正規化(全角数字・空白・ハイフンを許容)。形式不正はattemptsを増やさない。
-  const { code: rawCode } = req.body || {};
-  const code = normalizeOtpCode(rawCode);
-  if (!code) {
-    return res.status(400).json({ error: 'コードの形式が正しくありません' });
-  }
-
-  // 4. レコードの存在確認
-  const record = await readOtp(normalizedEmail);
-  if (!record) {
-    return res.status(401).json({ code: 'CODE_EXPIRED', error: 'コードの有効期限が切れました。再送してください' });
-  }
-
-  // 5. email単位の検証制限(レコードが存在するときだけ数える。第三者が本人に
-  // 気づかれずに1日分の検証枠を使い切れないようにするため)
-  const emailOk = await checkRateLimit(
-    redisKey('ratelimit', 'otp-verify', 'email', normalizedEmail),
-    OTP_VERIFY_LIMIT_EMAIL,
-    OTP_VERIFY_WINDOW_EMAIL_SECONDS
-  );
-  if (!emailOk) {
-    return res.status(429).json({ error: '検証の試行回数が多すぎます。しばらく時間をおいて再度お試しください' });
-  }
-
-  // 6. 試行回数を加算。INCRはアトミックなので、同時リクエストが来てもここで
-  // OTP_MAX_ATTEMPTSを超えた分は照合フェーズへ進めない。
-  const attempts = await incrementOtpAttempts(normalizedEmail);
-  if (attempts > OTP_MAX_ATTEMPTS) {
-    await clearOtpState(normalizedEmail);
-    return res.status(401).json({ code: 'CODE_EXPIRED', error: 'コードの有効期限が切れました。再送してください' });
-  }
-
-  // 7. 照合
-  const expectedHash = hashOtpCode(normalizedEmail, code);
-  if (!timingSafeEqualHex(expectedHash, record.hash)) {
-    // ちょうど上限に達した失敗(5回目)ならここでレコードを消す。次(6回目)は
-    // 上のreadOtp()が空振りしてCODE_EXPIREDになる。
-    if (attempts >= OTP_MAX_ATTEMPTS) {
-      await clearOtpState(normalizedEmail);
-    }
-    return res.status(401).json({ code: 'INVALID_CODE', error: 'コードが正しくありません' });
-  }
-
-  // 8. 照合成功。即削除してから契約状態を確認する(request-otp時から時間が
-  // 空くため、getSubscriptionStateCached()で改めて見る。個別のNO_CUSTOMER等の
-  // コードは出さず、api/_auth.jsのauthenticate()と同じ汎用401にする)。
-  await clearOtpState(normalizedEmail);
-
+  // 契約の再確認。旧OTP方式のverify-otpと同じ、getSubscriptionStateCached()による
+  // 再チェック(短TTLのRedisキャッシュ経由。リクエストごとにStripeへ生で問い合わせない)。
   const { active, limits, period, campaign } = await getSubscriptionStateCached(normalizedEmail);
   if (!active) {
     return res.status(401).json({
       code: 'SUBSCRIPTION_INACTIVE',
-      error: 'サブスクリプションが有効ではありません。もう一度ログインからやり直してください',
+      error: 'ご契約が確認できませんでした。お申し込み状況をご確認ください',
     });
   }
 
   const admin = isAdminEmail(normalizedEmail);
 
-  // 会員番号の採番フォールバック。本来はWebhook(api/stripe-webhook.js)で即時に
-  // 付くはずだが、届かなかった場合の保険としてログイン時にも確認する(冪等)。
-  // 管理者はStripe顧客を持たないため対象外(呼んでも何もせず終わるが、不要な
-  // Stripe往復を避けるため先に弾く)。
-  //
-  // 【既に番号がある人への近道】hasMemberNo()はRedisの対応表だけを見るため
-  // Stripeへ一切問い合わせない。これが真ならassignMemberNoIfMissing()
-  // (customers.list・subscriptions.list・customers.retrieveの3往復)を呼ばずに
-  // 済ませる。毎回のログインでStripeに余計な往復をさせないための最適化で、
-  // Stripe側の写しとのずれ直しは日次cronの保険ステップに任せる(そちらは
-  // 番号の有無に関わらず毎回assignMemberNoIfMissing()を呼ぶ)。
+  // Checkoutのconsent_collectionで既に同意済みなら、ログイン後の確認ゲートを
+  // 二重に出さないようここで検出・記録しておく(旧OTP方式のrequest-otpが行っていた
+  // 処理をこの単一ステップのログインへ移設)。失敗してもログイン自体は継続する
+  // (detectAndRecordCheckoutConsent()内で吸収済み)。
+  if (!admin && !isTosConsentCurrent(await getTosConsent(normalizedEmail))) {
+    await detectAndRecordCheckoutConsent(normalizedEmail);
+  }
+
+  // 会員番号の採番フォールバック。旧OTP方式のverify-otpと同じ保険(Webhookが
+  // 届かなかった場合用)。管理者はStripe顧客を持たないため対象外。
   // 失敗してもログイン自体は継続する。
   if (!admin) {
     try {
@@ -274,21 +115,4 @@ async function handleVerifyOtp(req, res) {
   const token = createSessionToken(normalizedEmail);
   const quota = await readQuota({ email: normalizedEmail, limits, period, campaign });
   return res.status(200).json({ success: true, admin, token, quota });
-}
-
-export default async function handler(req, res) {
-  if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method not allowed' });
-  }
-
-  const { action } = req.body || {};
-
-  if (action === 'request-otp') {
-    return handleRequestOtp(req, res);
-  }
-  if (action === 'verify-otp') {
-    return handleVerifyOtp(req, res);
-  }
-
-  return res.status(400).json({ error: 'action は request-otp または verify-otp を指定してください' });
 }

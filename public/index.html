@@ -270,7 +270,7 @@
     gap: 10px;
   }
 
-  input[type="text"], input[type="email"] {
+  input[type="text"], input[type="email"], input[type="password"] {
     flex: 1;
     background: var(--bg);
     border: 1px solid var(--border);
@@ -282,11 +282,14 @@
     outline: none;
     transition: border-color 0.2s;
   }
-  input[type="text"]:focus, input[type="email"]:focus {
+  input[type="text"]:focus, input[type="email"]:focus, input[type="password"]:focus {
     border-color: var(--accent);
   }
-  input[type="text"]::placeholder, input[type="email"]::placeholder {
+  input[type="text"]::placeholder, input[type="email"]::placeholder, input[type="password"]::placeholder {
     color: var(--text2);
+  }
+  input[readonly] {
+    opacity: 0.7;
   }
 
   .btn-primary {
@@ -1342,35 +1345,51 @@
   <!-- 決済(Checkout)から戻ってきたときの案内。成功/キャンセルどちらも課金結果に
        関する情報なのでエラー表示(#login-error、赤)とは分けて、ここに出す。 -->
   <div id="login-info" style="display:none;color:var(--text);font-size:13px;margin-bottom:14px;line-height:1.6;background:var(--surface2);border-radius:var(--radius);padding:12px 14px;"></div>
-  <div id="login-email-step" class="input-card">
+  <form id="login-form-step" class="input-card" onsubmit="event.preventDefault(); handleLoginSubmit(); return false;">
     <div class="section-label">メールアドレスでログイン</div>
     <p style="font-size:13px;color:var(--text2);margin-bottom:14px;line-height:1.6;">
-      ご契約時に登録したメールアドレスを入力してください。
+      ご契約時に登録したメールアドレスとパスワードを入力してください。
     </p>
-    <div class="model-input-wrap">
-      <input type="email" id="login-email-input" placeholder="メールアドレス" />
-      <button class="btn-primary" id="login-btn" onclick="requestOtp()">ログイン</button>
+    <div style="margin-bottom:10px;">
+      <input type="email" id="login-email-input" autocomplete="username" placeholder="メールアドレス" style="width:100%;" />
     </div>
+    <div class="model-input-wrap">
+      <input type="password" id="login-password-input" autocomplete="current-password" placeholder="パスワード" />
+      <button type="button" onclick="togglePasswordVisibility('login-password-input', this)"
+        style="background:none;border:1px solid var(--border);color:var(--text);padding:8px 16px;border-radius:6px;font-size:13px;cursor:pointer;font-family:inherit;">表示</button>
+    </div>
+    <button type="submit" class="btn-primary" id="login-btn" style="width:100%;margin-top:14px;">ログイン</button>
     <div id="login-error" style="display:none;color:var(--error);font-size:13px;margin-top:10px;"></div>
-    <!-- 未契約(NO_CUSTOMER/NO_ACTIVE_SUBSCRIPTION)のログイン失敗時だけ出す申し込み導線。
+    <div id="login-forgot-link-wrap" style="text-align:center;margin-top:12px;">
+      <button type="button" onclick="showForgotPasswordStep()"
+        style="background:none;border:none;color:var(--accent);font-size:13px;cursor:pointer;font-family:inherit;text-decoration:underline;">パスワードを忘れた方</button>
+    </div>
+    <!-- PASSWORD_NOT_SET(パスワード未設定)のログイン失敗時だけ出す導線。
+         入力済みのメールアドレスでapi/forgot-password.jsを呼ぶ(sendPasswordSetupEmail())。 -->
+    <button type="button" id="login-password-not-set-btn" onclick="sendPasswordSetupEmail()"
+      style="display:none;width:100%;margin-top:10px;background:none;border:1px solid var(--border);color:var(--text);padding:8px 16px;border-radius:6px;font-size:13px;cursor:pointer;font-family:inherit;">パスワード設定メールを送る</button>
+    <!-- PASSWORD_NOT_SET・SUBSCRIPTION_INACTIVEのログイン失敗時だけ出す申し込み導線。
          入力済みのメールアドレスを引き継いでプラン選択モーダルを開く。 -->
     <button type="button" id="login-signup-suggest" onclick="openSignupModal(document.getElementById('login-email-input').value)"
       style="display:none;width:100%;margin-top:10px;background:none;border:1px solid var(--border);color:var(--text);padding:8px 16px;border-radius:6px;font-size:13px;cursor:pointer;font-family:inherit;">申し込みはこちら</button>
-  </div>
-  <!-- request-otp成功後に表示するコード入力ステップ。 -->
-  <div id="login-otp-step" class="input-card" style="display:none;">
-    <div class="section-label">ログインコードを入力</div>
-    <p id="login-otp-sent-to" style="font-size:13px;color:var(--text2);margin-bottom:14px;line-height:1.6;"></p>
-    <div class="model-input-wrap">
-      <input type="text" id="login-otp-input" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]*" maxlength="6" placeholder="6桁のコード" />
-      <button class="btn-primary" id="login-otp-submit-btn" onclick="verifyOtp()">ログイン</button>
+  </form>
+  <!-- 「パスワードを忘れた方」。メール入力だけの画面で、送信すると常に同じ案内文(サーバーの
+       ACCEPTED_RESPONSE)を表示する(契約の有無が分からないようにするための仕様。
+       api/forgot-password.js参照)。 -->
+  <div id="login-forgot-step" class="input-card" style="display:none;">
+    <div class="section-label">パスワードを忘れた方</div>
+    <p style="font-size:13px;color:var(--text2);margin-bottom:14px;line-height:1.6;">
+      ご登録のメールアドレスを入力してください。
+    </p>
+    <div id="login-forgot-form">
+      <input type="email" id="login-forgot-email-input" autocomplete="username" placeholder="メールアドレス" style="width:100%;margin-bottom:10px;" />
+      <button type="button" class="btn-primary" id="login-forgot-submit-btn" onclick="submitForgotPassword()" style="width:100%;">送信</button>
+      <div id="login-forgot-error" style="display:none;color:var(--error);font-size:13px;margin-top:10px;"></div>
     </div>
-    <div id="login-otp-error" style="display:none;color:var(--error);font-size:13px;margin-top:10px;"></div>
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:14px;">
-      <button type="button" id="login-otp-resend-btn" onclick="resendOtp()"
-        style="background:none;border:1px solid var(--border);color:var(--text);padding:8px 16px;border-radius:6px;font-size:13px;cursor:pointer;font-family:inherit;">コードを再送</button>
-      <button type="button" id="login-otp-change-email-btn" onclick="backToEmailStep()"
-        style="background:none;border:none;color:var(--accent);font-size:13px;cursor:pointer;font-family:inherit;text-decoration:underline;">メールアドレスを変更</button>
+    <div id="login-forgot-sent-message" style="display:none;color:var(--text);font-size:13px;margin-top:4px;line-height:1.6;"></div>
+    <div style="text-align:center;margin-top:14px;">
+      <button type="button" onclick="backToLoginFormStep()"
+        style="background:none;border:none;color:var(--accent);font-size:13px;cursor:pointer;font-family:inherit;text-decoration:underline;">ログイン画面に戻る</button>
     </div>
   </div>
   <div style="text-align:center;margin-top:16px;">
@@ -1383,6 +1402,36 @@
     <a href="/privacy.html" target="_blank" rel="noopener" style="color:var(--text2);">プライバシーポリシー</a>
     ・
     <a href="/tokushoho.html" target="_blank" rel="noopener" style="color:var(--text2);">特定商取引法に基づく表記</a>
+  </div>
+</div>
+
+<!-- パスワード設定・再設定画面。?reset_token=で開いたときだけ表示する(showResetPasswordGate()参照)。
+     purposeで見出し・ボタン名を「設定」/「再設定」に出し分ける。 -->
+<div id="reset-password-gate" style="display:none;max-width:400px;margin:60px auto;padding:0 16px;">
+  <div class="input-card">
+    <div class="section-label" id="reset-password-heading">パスワードを設定</div>
+    <form id="reset-password-form" style="display:none;" onsubmit="event.preventDefault(); submitResetPassword(); return false;">
+      <div style="margin-bottom:10px;">
+        <input type="email" id="reset-password-email-input" readonly autocomplete="username" style="width:100%;" />
+      </div>
+      <div class="model-input-wrap" style="margin-bottom:10px;">
+        <input type="password" id="reset-password-new-input" autocomplete="new-password" minlength="8" placeholder="新しいパスワード(8文字以上)" />
+        <button type="button" onclick="togglePasswordVisibility('reset-password-new-input', this)"
+          style="background:none;border:1px solid var(--border);color:var(--text);padding:8px 16px;border-radius:6px;font-size:13px;cursor:pointer;font-family:inherit;">表示</button>
+      </div>
+      <div class="model-input-wrap">
+        <input type="password" id="reset-password-confirm-input" autocomplete="new-password" minlength="8" placeholder="新しいパスワード(確認用)" />
+        <button type="button" onclick="togglePasswordVisibility('reset-password-confirm-input', this)"
+          style="background:none;border:1px solid var(--border);color:var(--text);padding:8px 16px;border-radius:6px;font-size:13px;cursor:pointer;font-family:inherit;">表示</button>
+      </div>
+      <p style="font-size:12px;color:var(--text2);margin-top:8px;">8文字以上で入力してください。</p>
+      <button type="submit" class="btn-primary" id="reset-password-submit-btn" style="width:100%;margin-top:6px;">パスワードを設定</button>
+      <div id="reset-password-error" style="display:none;color:var(--error);font-size:13px;margin-top:10px;"></div>
+    </form>
+    <!-- リンクの有効期限切れ・使用済み・loggedIn:falseなど、フォームの代わりに
+         案内文+1個の導線ボタンだけを出す状態。showResetPasswordMessage()が出し分ける。 -->
+    <div id="reset-password-message" style="display:none;color:var(--text);font-size:13px;line-height:1.6;"></div>
+    <div id="reset-password-message-action" style="margin-top:14px;"></div>
   </div>
 </div>
 
@@ -2063,217 +2112,189 @@ function extractJSON(raw) {
   throw new Error('JSON not properly closed');
 }
 
-// コード入力ステップへ進んだときのメールアドレス。「メールアドレスを変更」で
-// メール入力ステップへ戻っても消さない(同じアドレスに戻ってきたときにrequestOtp()が
-// 判定に使うため)。requestOtp()で別のアドレスへ切り替わったとき・showLoginGate()での
-// 完全リセット時にのみクリアする。
-let otpPendingEmail = null;
+// ===== パスワードログイン =====
 
-async function requestOtp() {
-  const input = document.getElementById('login-email-input');
-  const email = input.value.trim();
-  input.value = email;
-  if (!email) return;
+// 入力中のパスワードの表示/非表示を切り替える。ログイン・パスワード設定/再設定の
+// 3箇所(login-password-input・reset-password-new-input・reset-password-confirm-input)
+// で共通に使う。
+function togglePasswordVisibility(inputId, btn) {
+  const input = document.getElementById(inputId);
+  if (!input) return;
+  const showing = input.type === 'text';
+  input.type = showing ? 'password' : 'text';
+  btn.textContent = showing ? '表示' : '非表示';
+}
 
-  // 直前にOTPを送信済みの同じメールアドレスへ「メールアドレスを変更」経由で
-  // 戻ってきただけなら、request-otpを叩き直さずコード入力ステップへ戻す。
-  // 叩き直すと60秒のクールダウンに当たって429になり、既に届いている有効な
-  // コードを使えないままコード入力画面へ進めなくなる問題があった。
-  if (otpPendingEmail && email === otpPendingEmail) {
-    showOtpStep(email, false);
-    return;
+// Credential Management API(navigator.credentials.store())での明示的なパスワード保存。
+// iOS Safari(WebKit)は2026-12時点で未対応なので効果が無く、window.PasswordCredentialの
+// 有無で判定して対応ブラウザ(Chrome/Android等)でだけ試す。失敗(ユーザーが保存を拒否した
+// 場合を含む)は無視してよい(あくまで保存の「きっかけ」で、ログイン自体の成否には関係ない)。
+// formIdの要素はusername/current-password・new-passwordのautocomplete属性を持つ入力を
+// 含む<form>であること。呼び出し側は、この呼び出しが終わるまでフォームの非表示・値クリア・
+// ページ遷移を行わないこと(フォームの現在値を読むため)。
+async function tryStorePasswordCredential(formId) {
+  if (!window.PasswordCredential) return;
+  try {
+    const form = document.getElementById(formId);
+    await navigator.credentials.store(new PasswordCredential(form));
+  } catch (err) {
+    // 無視してよい(上記コメント参照)
   }
-  otpPendingEmail = null;
+}
+
+async function handleLoginSubmit() {
+  const email = document.getElementById('login-email-input').value.trim();
+  const password = document.getElementById('login-password-input').value;
+  if (!email || !password) return;
 
   const btn = document.getElementById('login-btn');
   const errorEl = document.getElementById('login-error');
+  const passwordNotSetBtn = document.getElementById('login-password-not-set-btn');
   const signupSuggestBtn = document.getElementById('login-signup-suggest');
+  const forgotLinkWrap = document.getElementById('login-forgot-link-wrap');
   hideError(errorEl);
+  passwordNotSetBtn.style.display = 'none';
   signupSuggestBtn.style.display = 'none';
+  forgotLinkWrap.style.display = 'block';
 
   await withButtonGuard(btn, async () => {
     try {
       const response = await fetch('/api/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'request-otp', email })
+        body: JSON.stringify({ email, password })
       });
       const data = await response.json();
 
       if (!response.ok) {
-        showError(errorEl, data.error || 'ログインに失敗しました');
-        // 未契約(顧客なし/有効なサブスクなし)のときだけ申し込みへの導線を出す。
-        // それ以外(レート制限・サーバーエラー等)では出さない。
-        if (data.code === 'NO_CUSTOMER' || data.code === 'NO_ACTIVE_SUBSCRIPTION') {
+        // PASSWORD_NOT_SET(パスワード未設定)は設定メール送信ボタンと申し込み導線の
+        // 両方を出し、案内文を「パスワード設定メールを送る」ボタンへの誘導に差し替え、
+        // 紛らわしい「パスワードを忘れた方」リンクは隠す(パスワードが無い状態では
+        // 再設定ではなく初回設定になるため導線を一本化する)。
+        // SUBSCRIPTION_INACTIVE(契約が確認できない)は申し込み導線だけ出す。
+        // それ以外(パスワード誤り・レート制限・サーバーエラー等)はどちらも出さない。
+        if (data.code === 'PASSWORD_NOT_SET') {
+          showError(errorEl, 'パスワードがまだ設定されていません。下の「パスワード設定メールを送る」を押すと、設定用のメールが届きます');
+          passwordNotSetBtn.style.display = 'block';
           signupSuggestBtn.style.display = 'block';
-        }
-        return;
-      }
-
-      showOtpStep(email);
-
-    } catch (err) {
-      showError(errorEl, '通信エラーが発生しました。もう一度お試しください。');
-    }
-  }, '確認中...');
-}
-
-// メールアドレス入力ステップからコード入力ステップへ切り替える。
-// startCountdown=falseは、新たにOTPを送っていない(=requestOtp()の同一アドレス
-// ショートカット経路)場合に使う。再送のクールダウン表示を60秒へ巻き戻さないため。
-function showOtpStep(email, startCountdown = true) {
-  otpPendingEmail = email;
-  document.getElementById('login-email-step').style.display = 'none';
-  document.getElementById('login-otp-step').style.display = 'block';
-  document.getElementById('login-otp-sent-to').textContent = email + ' にコードを送信しました';
-  const codeInput = document.getElementById('login-otp-input');
-  codeInput.value = '';
-  hideError(document.getElementById('login-otp-error'));
-  codeInput.focus();
-  if (startCountdown) {
-    startOtpResendCountdown();
-  }
-}
-
-// コード入力ステップからメールアドレス入力ステップへ戻す。「メールアドレスを変更」導線と、
-// verifyOtp()でSUBSCRIPTION_INACTIVEを受け取った場合の両方から呼ぶ。
-function backToEmailStep() {
-  stopOtpResendCountdown();
-  document.getElementById('login-otp-step').style.display = 'none';
-  document.getElementById('login-otp-input').value = '';
-  hideError(document.getElementById('login-otp-error'));
-  document.getElementById('login-email-step').style.display = 'block';
-}
-
-let otpResendCountdownTimer = null;
-
-// 再送ボタンを60秒間disabledにし、残り秒数を表示する。
-function startOtpResendCountdown() {
-  stopOtpResendCountdown();
-  const btn = document.getElementById('login-otp-resend-btn');
-  let remaining = 60;
-  btn.disabled = true;
-  btn.textContent = `コードを再送(${remaining}秒)`;
-  otpResendCountdownTimer = setInterval(() => {
-    remaining -= 1;
-    if (remaining <= 0) {
-      stopOtpResendCountdown();
-      return;
-    }
-    btn.textContent = `コードを再送(${remaining}秒)`;
-  }, 1000);
-}
-
-// カウントダウンを止めて再送ボタンを押せる状態に戻す。setIntervalの後始末はここに集約する。
-function stopOtpResendCountdown() {
-  if (otpResendCountdownTimer) {
-    clearInterval(otpResendCountdownTimer);
-    otpResendCountdownTimer = null;
-  }
-  const btn = document.getElementById('login-otp-resend-btn');
-  if (btn) {
-    btn.disabled = false;
-    btn.textContent = 'コードを再送';
-  }
-}
-
-async function verifyOtp() {
-  const codeInput = document.getElementById('login-otp-input');
-  const code = codeInput.value.trim();
-  if (!code) return;
-
-  const email = document.getElementById('login-email-input').value.trim();
-  const btn = document.getElementById('login-otp-submit-btn');
-  const errorEl = document.getElementById('login-otp-error');
-  hideError(errorEl);
-
-  await withButtonGuard(btn, async () => {
-    try {
-      const response = await fetch('/api/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'verify-otp', email, code })
-      });
-      const data = await response.json();
-
-      if (!response.ok) {
-        if (data.code === 'INVALID_CODE') {
-          showError(errorEl, 'コードが正しくありません');
-          codeInput.value = '';
-          codeInput.focus();
-        } else if (data.code === 'CODE_EXPIRED') {
-          showError(errorEl, 'コードの有効期限が切れました。再送してください');
-          // カウントダウン中でなければ(=止まったまま残っていれば)再送を押せる状態にする。
-          if (!otpResendCountdownTimer) {
-            const resendBtn = document.getElementById('login-otp-resend-btn');
-            resendBtn.disabled = false;
-            resendBtn.textContent = 'コードを再送';
-          }
-        } else if (data.code === 'SUBSCRIPTION_INACTIVE') {
-          // 照合成功時点でサーバー側のotp:{email}は既に削除済み(api/login.jsのverify-otp参照)。
-          // otpPendingEmailを残すと、同じアドレスに戻ったときrequestOtp()のショートカットが
-          // 発動して存在しないOTPへ戻ってしまう(コード入力してもCODE_EXPIREDになる)ため、
-          // ここでは必ずクリアして新しいコードを送り直させる。
-          otpPendingEmail = null;
-          backToEmailStep();
-          showError(document.getElementById('login-error'), data.error || 'サブスクリプションが有効ではありません');
+          forgotLinkWrap.style.display = 'none';
         } else {
-          // 429(検証回数制限)等、上記以外はサーバーのエラー文言をそのまま出す。
-          showError(errorEl, data.error || 'エラーが発生しました');
+          showError(errorEl, data.error || 'ログインに失敗しました');
+          if (data.code === 'SUBSCRIPTION_INACTIVE') {
+            signupSuggestBtn.style.display = 'block';
+          }
         }
         return;
       }
 
       localStorage.setItem('session_token', data.token);
-      updateQuota(data.quota);
-      await checkCompanyAndRoute();
+      await tryStorePasswordCredential('login-form-step');
+      // DOM切り替え(checkCompanyAndRoute())ではなくページ自体を再読み込みする。
+      // クエリ・ハッシュ無しのトップに遷移すれば、起動時のDOMContentLoadedが
+      // localStorageのsession_tokenを見つけてcheckCompanyAndRoute()へ進む(下記参照)。
+      // 実ページ遷移を経由することで、iOS Safari(Credential Management API未対応)でも
+      // パスワード保存プロンプトが出やすくなる。
+      window.location.replace(window.location.pathname);
 
     } catch (err) {
       showError(errorEl, '通信エラーが発生しました。もう一度お試しください。');
     }
-  }, '確認中...');
+  }, 'ログイン中...');
 }
 
-// request-otpを再実行する。withButtonGuard()は使わない(disabled/textContentの
-// 復元処理がstartOtpResendCountdown()/stopOtpResendCountdown()の管理する状態と
-// 食い違うため)。二重送信防止・ボタン状態の管理はこの関数の中で直接行う。
-async function resendOtp() {
+// ログインフォームから「パスワードを忘れた方」画面へ切り替える。入力済みの
+// メールアドレスを引き継ぐ。
+function showForgotPasswordStep() {
+  const email = document.getElementById('login-email-input').value.trim();
+  document.getElementById('login-forgot-email-input').value = email;
+  document.getElementById('login-forgot-form').style.display = 'block';
+  hideError(document.getElementById('login-forgot-error'));
+  document.getElementById('login-forgot-sent-message').style.display = 'none';
+  document.getElementById('login-form-step').style.display = 'none';
+  document.getElementById('login-forgot-step').style.display = 'block';
+}
+
+// ログインフォームの表示状態をリセットする(パスワード入力・エラー・導線ボタンを
+// すべて初期状態に戻す)。showLoginGate()・backToLoginFormStep()の両方から呼ぶ。
+function resetLoginFormState() {
+  hideError(document.getElementById('login-error'));
+  document.getElementById('login-password-not-set-btn').style.display = 'none';
+  document.getElementById('login-signup-suggest').style.display = 'none';
+  document.getElementById('login-forgot-link-wrap').style.display = 'block';
+  document.getElementById('login-password-input').value = '';
+  document.getElementById('login-forgot-step').style.display = 'none';
+  document.getElementById('login-form-step').style.display = 'block';
+  const loginInfoEl = document.getElementById('login-info');
+  loginInfoEl.textContent = '';
+  loginInfoEl.style.display = 'none';
+}
+
+function backToLoginFormStep() {
+  resetLoginFormState();
+}
+
+// 「パスワードを忘れた方」画面からの送信。契約の有無に関わらず常に同じ案内文
+// (サーバーのACCEPTED_RESPONSE)を表示する(api/forgot-password.js参照。
+// アカウントの存在有無が応答から推測できないようにするため)。
+async function submitForgotPassword() {
+  const email = document.getElementById('login-forgot-email-input').value.trim();
+  if (!email) return;
+
+  const btn = document.getElementById('login-forgot-submit-btn');
+  const errorEl = document.getElementById('login-forgot-error');
+  hideError(errorEl);
+
+  await withButtonGuard(btn, async () => {
+    try {
+      const response = await fetch('/api/forgot-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email })
+      });
+      const data = await response.json();
+
+      if (!response.ok) {
+        showError(errorEl, data.error || '送信に失敗しました');
+        return;
+      }
+
+      document.getElementById('login-forgot-form').style.display = 'none';
+      const messageEl = document.getElementById('login-forgot-sent-message');
+      messageEl.textContent = data.message;
+      messageEl.style.display = 'block';
+
+    } catch (err) {
+      showError(errorEl, '通信エラーが発生しました。もう一度お試しください。');
+    }
+  }, '送信中...');
+}
+
+// ログイン画面のPASSWORD_NOT_SETボタンから呼ぶ。入力済みのメールアドレスで
+// api/forgot-password.jsを呼び、結果を#login-info(決済結果等と同じ案内欄)に表示する
+// (画面は切り替えない)。
+async function sendPasswordSetupEmail() {
   const email = document.getElementById('login-email-input').value.trim();
   if (!email) return;
 
-  const btn = document.getElementById('login-otp-resend-btn');
-  if (btn.disabled) return;
+  const btn = document.getElementById('login-password-not-set-btn');
 
-  const errorEl = document.getElementById('login-otp-error');
-  hideError(errorEl);
+  await withButtonGuard(btn, async () => {
+    try {
+      const response = await fetch('/api/forgot-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email })
+      });
+      const data = await response.json();
 
-  btn.disabled = true;
-  btn.textContent = '送信中...';
+      const loginInfoEl = document.getElementById('login-info');
+      loginInfoEl.textContent = response.ok ? data.message : (data.error || '送信に失敗しました');
+      loginInfoEl.style.display = 'block';
 
-  let succeeded = false;
-  try {
-    const response = await fetch('/api/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'request-otp', email })
-    });
-    const data = await response.json();
-
-    if (!response.ok) {
-      showError(errorEl, data.error || '再送に失敗しました');
-      return;
+    } catch (err) {
+      showError(document.getElementById('login-error'), '通信エラーが発生しました。もう一度お試しください。');
     }
-
-    succeeded = true;
-    startOtpResendCountdown();
-
-  } catch (err) {
-    showError(errorEl, '通信エラーが発生しました。もう一度お試しください。');
-  } finally {
-    if (!succeeded) {
-      stopOtpResendCountdown();
-    }
-  }
+  }, '送信中...');
 }
 
 function showLoginGate(message) {
@@ -2281,9 +2302,9 @@ function showLoginGate(message) {
   document.getElementById('app-main').style.display = 'none';
   document.getElementById('tos-gate').style.display = 'none';
   document.getElementById('company-setup-gate').style.display = 'none';
+  document.getElementById('reset-password-gate').style.display = 'none';
   document.getElementById('login-gate').style.display = 'block';
-  otpPendingEmail = null; // セッション切れ等での完全リセット時は古いアドレスを引きずらない
-  backToEmailStep();
+  resetLoginFormState();
   if (message) {
     showError(document.getElementById('login-error'), message);
   }
@@ -2294,6 +2315,160 @@ function showLoginGate(message) {
 function handleSessionExpired(cleanup) {
   if (typeof cleanup === 'function') cleanup();
   showLoginGate('セッションの有効期限が切れました。再度ログインしてください。');
+}
+
+// ===== パスワード設定・再設定(?reset_token=で開いたとき) =====
+
+// 生トークンはURL・DOM(input value等)に残さず、このJS変数だけで保持する。
+let resetPasswordToken = null;
+
+const RESET_PASSWORD_HEADING_BY_PURPOSE = { initial: 'パスワードを設定', reset: 'パスワードを再設定' };
+
+// GET /api/reset-password?token=...でリンクの有効性を確認し、有効なら入力フォームを、
+// 無効(期限切れ・使用済み・不正)なら案内文+導線だけを出す。
+async function showResetPasswordGate(token) {
+  document.getElementById('login-gate').style.display = 'none';
+  document.getElementById('tos-gate').style.display = 'none';
+  document.getElementById('company-setup-gate').style.display = 'none';
+  document.getElementById('app-main').style.display = 'none';
+  document.getElementById('reset-password-gate').style.display = 'block';
+
+  try {
+    const response = await fetch('/api/reset-password?token=' + encodeURIComponent(token));
+    const data = await response.json();
+
+    if (!response.ok) {
+      showResetPasswordInvalid(data.error || 'このリンクは無効です。');
+      return;
+    }
+
+    // peekが成功した時点でURLからreset_tokenを消す(トークンがブラウザ履歴や
+    // 画面共有に残らないように)。トークン自体はresetPasswordTokenにJSの変数として
+    // 保持する(以降のsubmitResetPassword()が使う)。
+    const url = new URL(window.location.href);
+    url.searchParams.delete('reset_token');
+    window.history.replaceState({}, '', url.pathname + (url.search || ''));
+
+    resetPasswordToken = token;
+
+    const heading = RESET_PASSWORD_HEADING_BY_PURPOSE[data.purpose] || RESET_PASSWORD_HEADING_BY_PURPOSE.initial;
+    document.getElementById('reset-password-heading').textContent = heading;
+    document.getElementById('reset-password-submit-btn').textContent = heading;
+    document.getElementById('reset-password-email-input').value = data.email;
+    document.getElementById('reset-password-form').style.display = 'block';
+
+  } catch (err) {
+    showResetPasswordInvalid('通信エラーが発生しました。もう一度リンクを開き直してください。');
+  }
+}
+
+// フォームの代わりに案内文+「パスワードを忘れた方」への導線だけを出す
+// (期限切れ・使用済み・不正なトークンの場合)。
+function showResetPasswordInvalid(message) {
+  document.getElementById('reset-password-form').style.display = 'none';
+  const messageEl = document.getElementById('reset-password-message');
+  messageEl.textContent = message;
+  messageEl.style.display = 'block';
+
+  const actionEl = document.getElementById('reset-password-message-action');
+  actionEl.innerHTML = '';
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.textContent = 'パスワードを忘れた方からやり直す';
+  btn.style.cssText = 'width:100%;background:none;border:1px solid var(--border);color:var(--text);padding:8px 16px;border-radius:6px;font-size:13px;cursor:pointer;font-family:inherit;';
+  btn.onclick = () => {
+    document.getElementById('reset-password-gate').style.display = 'none';
+    showLoginGate('');
+    showForgotPasswordStep();
+  };
+  actionEl.appendChild(btn);
+}
+
+// パスワードの設定自体は完了したが、契約が確認できず自動ログインできなかった場合
+// (api/reset-password.jsがloggedIn:falseを返した場合)の案内。
+function showResetPasswordSubscriptionInactive() {
+  document.getElementById('reset-password-form').style.display = 'none';
+  const messageEl = document.getElementById('reset-password-message');
+  messageEl.textContent = 'パスワードを設定しました。ご契約が確認できなかったため、お申し込み状況をご確認ください。';
+  messageEl.style.display = 'block';
+
+  const email = document.getElementById('reset-password-email-input').value;
+  const actionEl = document.getElementById('reset-password-message-action');
+  actionEl.innerHTML = '';
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'btn-primary';
+  btn.style.width = '100%';
+  btn.textContent = '申し込み状況を確認する';
+  btn.onclick = () => {
+    document.getElementById('reset-password-gate').style.display = 'none';
+    document.getElementById('login-gate').style.display = 'block';
+    openSignupModal(email);
+  };
+  actionEl.appendChild(btn);
+}
+
+async function submitResetPassword() {
+  const newPassword = document.getElementById('reset-password-new-input').value;
+  const confirmPassword = document.getElementById('reset-password-confirm-input').value;
+  const errorEl = document.getElementById('reset-password-error');
+  hideError(errorEl);
+
+  // 確認用との一致・最小文字数はサーバーに送る前にフロントで止める
+  // (lib/password.jsのPASSWORD_MIN_LENGTHと同じ8文字)。
+  if (newPassword.length < 8) {
+    showError(errorEl, 'パスワードは8文字以上で入力してください');
+    return;
+  }
+  if (newPassword !== confirmPassword) {
+    showError(errorEl, '確認用のパスワードが一致しません');
+    return;
+  }
+  if (!resetPasswordToken) {
+    showError(errorEl, 'リンクの有効期限が切れました。もう一度リンクを開き直してください。');
+    return;
+  }
+
+  const btn = document.getElementById('reset-password-submit-btn');
+
+  await withButtonGuard(btn, async () => {
+    try {
+      const response = await fetch('/api/reset-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: resetPasswordToken, password: newPassword })
+      });
+      const data = await response.json();
+
+      if (!response.ok) {
+        if (data.code === 'TOKEN_INVALID') {
+          showResetPasswordInvalid(data.error || 'このリンクは無効です。');
+        } else {
+          showError(errorEl, data.error || 'パスワードの設定に失敗しました');
+        }
+        return;
+      }
+
+      // 送信成功(consume済み)の時点でトークンは使い切っているため、誤って
+      // 二重送信に使われないようクリアする。
+      resetPasswordToken = null;
+
+      if (data.loggedIn) {
+        localStorage.setItem('session_token', data.token);
+        await tryStorePasswordCredential('reset-password-form');
+        // handleLoginSubmit()と同じ理由(iOS SafariでCredential Management APIが
+        // 使えないこと)で、DOM切り替え(checkCompanyAndRoute())ではなくページを
+        // 再読み込みする。契約が確認できない(loggedIn:false)場合はこちらに来ず、
+        // 既存どおりshowResetPasswordSubscriptionInactive()の表示のまま遷移しない。
+        window.location.replace(window.location.pathname);
+      } else {
+        showResetPasswordSubscriptionInactive();
+      }
+
+    } catch (err) {
+      showError(errorEl, '通信エラーが発生しました。もう一度お試しください。');
+    }
+  }, '送信中...');
 }
 
 // 送信中はボタンをdisabledにして連打による二重送信を防ぐ共通ヘルパー。
@@ -2415,6 +2590,7 @@ document.getElementById('header-menu-actions').addEventListener('click', functio
     document.getElementById('hamburger-btn').style.display = 'none';
     closeHeaderMenu();
     document.getElementById('login-email-input').value = ''; // 入力欄をクリア
+    document.getElementById('login-password-input').value = '';
     companyInfo = null;
     clearQuota(); // 別アカウントでログインし直したときに前の残り回数を出さない
     pendingLogo = { setup: null, settings: null };
@@ -6222,7 +6398,16 @@ function isInAppBrowser() {
 }
 
 window.addEventListener('DOMContentLoaded', () => {
-  if (getSessionToken()) {
+  const urlParams = new URLSearchParams(window.location.search);
+
+  // パスワード設定・再設定リンク(?reset_token=、lib/passwordResetMail.jsの
+  // buildPasswordResetUrl()が組み立てるURL)。あれば最優先でこちらを処理し、
+  // 既存セッションがあっても自動ログイン(checkCompanyAndRoute())へは進ませない
+  // (リンクを開いた利用者の意図は常にパスワードの設定・再設定のため)。
+  const resetToken = urlParams.get('reset_token');
+  if (resetToken) {
+    showResetPasswordGate(resetToken);
+  } else if (getSessionToken()) {
     checkCompanyAndRoute();
   }
 
@@ -6237,7 +6422,6 @@ window.addEventListener('DOMContentLoaded', () => {
   // Stripeポータルでの解約操作後の戻り先）。あちらは 'cancel' という意味名で
   // 送ってくるので、番号との対応付けはここだけにある。ヘルプの節を増減して
   // 番号を振り直すときは、この行の追従を忘れないこと（無言でスクロール先がずれる）。
-  const urlParams = new URLSearchParams(window.location.search);
   if (urlParams.has('help')) {
     openHelpModal();
     if (urlParams.get('help') === 'cancel') {
@@ -6267,19 +6451,9 @@ window.addEventListener('DOMContentLoaded', () => {
     window.history.replaceState({}, '', cleanUrl);
   }
 
-  const loginEmailInput = document.getElementById('login-email-input');
-  if (loginEmailInput) {
-    loginEmailInput.addEventListener('keydown', e => {
-      if (e.key === 'Enter') requestOtp();
-    });
-  }
-
-  const loginOtpInput = document.getElementById('login-otp-input');
-  if (loginOtpInput) {
-    loginOtpInput.addEventListener('keydown', e => {
-      if (e.key === 'Enter') verifyOtp();
-    });
-  }
+  // ログインフォームは実際の<form>のため、Enterキーでの送信はonsubmit
+  // (handleLoginSubmit())にブラウザの既定動作としてそのまま委ねる
+  // (個別のkeydownリスナーは不要)。
 
   // Androidはcapture属性が無いとカメラが起動できずギャラリーしか開けないため2ボタン表示、
   // iOS/PCは1ボタン（従来のupload-zoneタップ）に戻す

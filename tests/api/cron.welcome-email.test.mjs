@@ -9,7 +9,7 @@
 // 簡略版をこのファイル専用に用意する(他ファイルには手を入れない)。
 //
 // 【Resend送信】lib/welcomeEmail.jsのsendWelcomeEmail()はグローバルfetchを直接
-// 呼ぶため、loader.mjsでは差し替えられない。tests/lib/otpMail.test.mjsと同じ方式で
+// 呼ぶため、loader.mjsでは差し替えられない。tests/lib/welcomeEmail.test.mjsと同じ方式で
 // globalThis.fetch自体をこのテストの中だけスタブに差し替える(afterEachで必ず元に戻す)。
 
 import { test, beforeEach, afterEach } from 'node:test';
