@@ -1360,7 +1360,7 @@
     </div>
     <button type="submit" class="btn-primary" id="login-btn" style="width:100%;margin-top:14px;">ログイン</button>
     <div id="login-error" style="display:none;color:var(--error);font-size:13px;margin-top:10px;"></div>
-    <div style="text-align:center;margin-top:12px;">
+    <div id="login-forgot-link-wrap" style="text-align:center;margin-top:12px;">
       <button type="button" onclick="showForgotPasswordStep()"
         style="background:none;border:none;color:var(--accent);font-size:13px;cursor:pointer;font-family:inherit;text-decoration:underline;">パスワードを忘れた方</button>
     </div>
@@ -2134,9 +2134,11 @@ async function handleLoginSubmit() {
   const errorEl = document.getElementById('login-error');
   const passwordNotSetBtn = document.getElementById('login-password-not-set-btn');
   const signupSuggestBtn = document.getElementById('login-signup-suggest');
+  const forgotLinkWrap = document.getElementById('login-forgot-link-wrap');
   hideError(errorEl);
   passwordNotSetBtn.style.display = 'none';
   signupSuggestBtn.style.display = 'none';
+  forgotLinkWrap.style.display = 'block';
 
   await withButtonGuard(btn, async () => {
     try {
@@ -2148,15 +2150,22 @@ async function handleLoginSubmit() {
       const data = await response.json();
 
       if (!response.ok) {
-        showError(errorEl, data.error || 'ログインに失敗しました');
         // PASSWORD_NOT_SET(パスワード未設定)は設定メール送信ボタンと申し込み導線の
-        // 両方を出す。SUBSCRIPTION_INACTIVE(契約が確認できない)は申し込み導線だけ出す。
+        // 両方を出し、案内文を「パスワード設定メールを送る」ボタンへの誘導に差し替え、
+        // 紛らわしい「パスワードを忘れた方」リンクは隠す(パスワードが無い状態では
+        // 再設定ではなく初回設定になるため導線を一本化する)。
+        // SUBSCRIPTION_INACTIVE(契約が確認できない)は申し込み導線だけ出す。
         // それ以外(パスワード誤り・レート制限・サーバーエラー等)はどちらも出さない。
         if (data.code === 'PASSWORD_NOT_SET') {
+          showError(errorEl, 'パスワードがまだ設定されていません。下の「パスワード設定メールを送る」を押すと、設定用のメールが届きます');
           passwordNotSetBtn.style.display = 'block';
           signupSuggestBtn.style.display = 'block';
-        } else if (data.code === 'SUBSCRIPTION_INACTIVE') {
-          signupSuggestBtn.style.display = 'block';
+          forgotLinkWrap.style.display = 'none';
+        } else {
+          showError(errorEl, data.error || 'ログインに失敗しました');
+          if (data.code === 'SUBSCRIPTION_INACTIVE') {
+            signupSuggestBtn.style.display = 'block';
+          }
         }
         return;
       }
@@ -2189,6 +2198,7 @@ function resetLoginFormState() {
   hideError(document.getElementById('login-error'));
   document.getElementById('login-password-not-set-btn').style.display = 'none';
   document.getElementById('login-signup-suggest').style.display = 'none';
+  document.getElementById('login-forgot-link-wrap').style.display = 'block';
   document.getElementById('login-password-input').value = '';
   document.getElementById('login-forgot-step').style.display = 'none';
   document.getElementById('login-form-step').style.display = 'block';
