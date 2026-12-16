@@ -88,6 +88,25 @@
     color: var(--accent);
   }
 
+  /* ホーム画面に追加したときのアイコン(favicon.svg)と同じ画像を使い回す。
+     border-radiusをpx固定ではなく%にしているのは、ヘッダー用(小)とログイン/
+     申し込み画面用(大)でサイズが変わってもスマホのホームアイコンと同じ
+     相似形の丸みを保つため。 */
+  .header-logo-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 20%;
+    display: block;
+    cursor: pointer;
+  }
+  .brand-icon-lg {
+    width: 80px;
+    height: 80px;
+    border-radius: 20%;
+    display: block;
+    margin: 0 auto 20px;
+  }
+
 
   .header-actions-wrap {
     display: flex;
@@ -1327,6 +1346,7 @@
 <div id="header-sticky-group">
 <header style="justify-content: space-between;">
   <div style="display: flex; align-items: center; gap: 12px;">
+    <img src="/favicon.svg" alt="照明サーチ" class="header-logo-icon" onclick="window.scrollTo({top: 0, behavior: 'smooth'})">
     <div class="logo">照明<span>サーチ</span></div>
   </div>
   <!-- ログイン後のみ表示するボタン群（初期状態は非表示） -->
@@ -1355,6 +1375,7 @@
 </div>
 
 <div id="login-gate" style="max-width:400px;margin:60px auto;padding:0 16px;">
+  <img src="/favicon.svg" alt="照明サーチ" class="brand-icon-lg">
   <p style="font-size:14px;color:var(--text2);margin-bottom:20px;line-height:1.7;text-align:center;">
     電気工事士向けの照明器具型番検索サービスです。型番や写真から現行品・後継品を調べ、発注メモや見積書の作成までサポートします。
   </p>
@@ -2038,6 +2059,7 @@
      レスポンスから描画し、ここには一切書かない(アップグレードモーダルと同じ方針)。 -->
 <div class="modal-overlay" id="signup-overlay" onclick="if(event.target===this) closeSignupModal()">
   <div class="modal-sheet">
+    <img src="/favicon.svg" alt="照明サーチ" class="brand-icon-lg">
     <div class="modal-header">
       <div class="modal-title" id="signup-title">新規お申し込み</div>
       <button class="modal-close" onclick="closeSignupModal()">✕</button>
