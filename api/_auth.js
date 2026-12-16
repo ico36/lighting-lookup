@@ -6,6 +6,10 @@
 import crypto from 'crypto';
 import { getSubscriptionStateCached } from '../lib/subscription';
 import { getPasswordRecord } from '../lib/passwordStore';
+import { isAdminEmail } from '../lib/adminEmails';
+import { getTosConsent, isTosConsentCurrent, detectAndRecordCheckoutConsent } from '../lib/legalConsent';
+import { assignMemberNoIfMissing, hasMemberNo } from '../lib/memberNo';
+import { readQuota } from '../lib/quota';
 
 const SESSION_DURATION_SECONDS = 60 * 60 * 24 * 30; // セッション有効期間: 30日
 
@@ -211,4 +215,41 @@ export async function requireAuth(req, res) {
  */
 export async function requireAuthWithPlan(req, res) {
   return authenticate(req, res);
+}
+
+/**
+ * ログイン成立後の共通処理。パスワード(api/login.js・api/reset-password.js)・
+ * パスキー(api/webauthn/login-verify.js)のどちらで本人確認できた場合も同じ:
+ * ADMIN_EMAILSバイパスの判定、ToS同意の自動検出、会員番号採番の保険、
+ * セッショントークンの発行、残り回数の取得を行い{ admin, token, quota }を返す。
+ *
+ * 呼び出し側は、事前にgetSubscriptionStateCached()で契約が有効であることを
+ * 確認済みであることが前提(ここでは契約状態を再確認しない。呼び出しのたびに
+ * 重複してStripe/Redisへ問い合わせないため)。
+ */
+export async function finalizeSessionLogin(email, { limits, period, campaign }) {
+  const admin = isAdminEmail(email);
+
+  // Checkoutのconsent_collectionで既に同意済みなら、ログイン後の確認ゲートを
+  // 二重に出さないようここで検出・記録しておく。失敗してもログイン自体は継続する
+  // (detectAndRecordCheckoutConsent()内で吸収済み)。
+  if (!admin && !isTosConsentCurrent(await getTosConsent(email))) {
+    await detectAndRecordCheckoutConsent(email);
+  }
+
+  // 会員番号の採番フォールバック。Webhookが届かなかった場合用の保険。
+  // 管理者はStripe顧客を持たないため対象外。失敗してもログイン自体は継続する。
+  if (!admin) {
+    try {
+      if (!(await hasMemberNo(email))) {
+        await assignMemberNoIfMissing(email);
+      }
+    } catch (err) {
+      console.error(`[finalizeSessionLogin] ${email} の会員番号採番に失敗しました:`, err);
+    }
+  }
+
+  const token = createSessionToken(email);
+  const quota = await readQuota({ email, limits, period, campaign });
+  return { admin, token, quota };
 }

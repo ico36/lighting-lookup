@@ -1,0 +1,136 @@
+// api/webauthn/login-verify.js
+// api/webauthn/login-options.jsが発行したオプションに対する
+// navigator.credentials.get()の結果を検証し、成立したらログイン済みにするAPI。
+// usernamelessなため、どのemailのログインかはcredentialIDの逆引き
+// (lib/passkeyStore.jsのgetPasskeyOwnerEmail())で初めて分かる。
+//
+// 【失敗理由を外から区別させない】次のいずれも同じ文言・同じコードのエラーに
+// する(どの段階で失敗したかが分かると、credentialIDの存在有無を外部から探る
+// 手がかりになるため、api/forgot-password.jsの「契約の有無を常に同じ応答に
+// する」方針と同じ考え方):
+//   - チャレンジが期限切れ・使用済み(nonceが無効)
+//   - credentialIDからemailが逆引きできない
+//   - 逆引きできたemailのpasskeysに、そのcredentialIDの記録が無い(削除済み)
+//   - 署名の検証(verifyAuthenticationResponse)に失敗した
+// 契約確認(SUBSCRIPTION_INACTIVE)は、本人確認(上記4つ)が終わった後の別の判定
+// のため、このまとめの対象外(credentialIDの存在有無とは無関係な情報のため、
+// api/login.jsと同じ扱いでよい)。
+//
+// api/login.js・api/reset-password.jsと同じ後処理(ADMIN_EMAILSバイパス・ToS同意の
+// 自動検出・会員番号採番・セッショントークン発行)はapi/_auth.jsの
+// finalizeSessionLogin()に共通化してあるので、ここでは繰り返さない。
+//
+// 必要な環境変数:
+//   KV_REST_API_URL, KV_REST_API_TOKEN, SESSION_SECRET
+//
+// Redisキー:
+//   ratelimit:webauthn:login-verify:ip:{ip} ... IP単位の緩い回数制限
+//   webauthn:challenge:auth:{nonce}・passkeys:{email}・passkeyOwner:{credentialID}
+//     ... lib/passkeyStore.js参照
+
+import { verifyAuthenticationResponse } from '@simplewebauthn/server';
+import { isoBase64URL } from '@simplewebauthn/server/helpers';
+import { getClientIp, checkRateLimit } from '../../lib/rateLimit';
+import { redisKey } from '../../lib/redis';
+import { getRpId, getExpectedOrigin } from '../../lib/webauthn';
+import {
+  consumeAuthenticationChallenge,
+  getPasskeyOwnerEmail,
+  getPasskeyRecord,
+  updatePasskeyUsage,
+} from '../../lib/passkeyStore';
+import { getSubscriptionStateCached } from '../../lib/subscription';
+import { finalizeSessionLogin } from '../_auth';
+
+// login-options.jsと同じ考え方のIP単位の緩い制限(推測を防ぐためではなく、
+// 未認証エンドポイントへの連打を抑えるためのもの)。
+const RATE_LIMIT = 30;
+const RATE_LIMIT_WINDOW_SECONDS = 60 * 15;
+
+function loginFailedResponse(res) {
+  return res.status(401).json({
+    code: 'PASSKEY_LOGIN_FAILED',
+    error: 'パスキーでのログインに失敗しました。もう一度お試しいただくか、パスワードでログインしてください',
+  });
+}
+
+export default async function handler(req, res) {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  const ip = getClientIp(req);
+  const ipOk = await checkRateLimit(
+    redisKey('ratelimit', 'webauthn', 'login-verify', 'ip', ip),
+    RATE_LIMIT,
+    RATE_LIMIT_WINDOW_SECONDS
+  );
+  if (!ipOk) {
+    return res.status(429).json({ error: 'しばらく時間をおいて再度お試しください' });
+  }
+
+  const { response, nonce } = req.body || {};
+  if (!response || typeof response !== 'object' || typeof nonce !== 'string' || !nonce) {
+    return loginFailedResponse(res);
+  }
+
+  // 消費(GETDEL)してから検証する。以後に失敗しても同じチャレンジは再利用できない。
+  const challenge = await consumeAuthenticationChallenge(nonce);
+  if (!challenge) {
+    return loginFailedResponse(res);
+  }
+
+  const credentialID = response.id;
+  if (typeof credentialID !== 'string' || !credentialID) {
+    return loginFailedResponse(res);
+  }
+
+  const email = await getPasskeyOwnerEmail(credentialID);
+  if (!email) {
+    return loginFailedResponse(res);
+  }
+
+  const record = await getPasskeyRecord(email, credentialID);
+  if (!record) {
+    return loginFailedResponse(res);
+  }
+
+  let verification;
+  try {
+    verification = await verifyAuthenticationResponse({
+      response,
+      expectedChallenge: challenge,
+      expectedOrigin: getExpectedOrigin(),
+      expectedRPID: getRpId(),
+      credential: {
+        id: credentialID,
+        publicKey: isoBase64URL.toBuffer(record.publicKey),
+        counter: record.counter,
+        transports: record.transports,
+      },
+      requireUserVerification: true,
+    });
+  } catch (err) {
+    console.error(`[login-verify] ${email} の検証中にエラーが発生しました:`, err.name, err.message);
+    return loginFailedResponse(res);
+  }
+
+  if (!verification.verified) {
+    return loginFailedResponse(res);
+  }
+
+  await updatePasskeyUsage(email, credentialID, verification.authenticationInfo.newCounter);
+
+  // 契約の再確認。パスワードログイン(api/login.js)と同じ、getSubscriptionStateCached()
+  // による再チェック。
+  const { active, limits, period, campaign } = await getSubscriptionStateCached(email);
+  if (!active) {
+    return res.status(401).json({
+      code: 'SUBSCRIPTION_INACTIVE',
+      error: 'ご契約が確認できませんでした。お申し込み状況をご確認ください',
+    });
+  }
+
+  const { admin, token, quota } = await finalizeSessionLogin(email, { limits, period, campaign });
+  return res.status(200).json({ success: true, admin, token, quota });
+}
