@@ -4545,6 +4545,15 @@ function encodeAuthenticationCredential(credential) {
 // stopPasskeyConditionalLogin()で中断する(エラー表示が重ならないようにするため)。
 let passkeyConditionalAbortController = null;
 
+// true の間にAbortErrorを受け取ったら、それはstopPasskeyConditionalLogin()
+// (パスワード送信)による中断だと判定する。チャレンジの期限前リフレッシュ
+// (下記CHALLENGE_REFRESH_MS)による自前のabort()と区別するためのフラグ。
+let passkeyConditionalStopRequested = false;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 // ログイン画面が表示されたとき(#login-gateを表示する分岐、DOMContentLoaded参照)に
 // 一度だけ呼ぶ。対応ブラウザでだけconditional UIのループを開始する。
 async function startPasskeyConditionalLogin() {
@@ -4554,30 +4563,48 @@ async function startPasskeyConditionalLogin() {
   } catch (err) {
     return;
   }
+  passkeyConditionalStopRequested = false;
   runPasskeyConditionalLoginLoop();
 }
 
 // パスワードでのログイン送信時に呼ぶ。待機中のnavigator.credentials.get()を中断する。
 function stopPasskeyConditionalLogin() {
   if (passkeyConditionalAbortController) {
+    passkeyConditionalStopRequested = true;
     passkeyConditionalAbortController.abort();
     passkeyConditionalAbortController = null;
   }
 }
 
 // mediation:'conditional'のnavigator.credentials.get()は、一度解決(成功/失敗)すると
-// 再度呼び直すまでメール欄の候補が出なくなる。そのため、チャレンジの期限切れ
-// (サーバー側5分)や検証失敗のたびに新しいチャレンジを取り直して呼び直し続ける
-// ループにする。抜けるのは、ログイン成功(ページ遷移するため実質終了)・
-// パスワード送信による中断(stopPasskeyConditionalLogin())・契約が確認できない
-// (取り直しても解決しないため)の3つだけ。
+// 再度呼び直すまでメール欄の候補が出なくなる。そのため、以下のループで繰り返し
+// 呼び直し続ける。
+//
+// チャレンジ(サーバー側TTL5分)の期限切れは、失敗を待ってから取り直すのではなく、
+// 利用者が何も操作しないままCHALLENGE_REFRESH_MS(期限より前)が経過した時点で
+// 自前のabort()を行い、新しいチャレンジで取り直す(期限切れで失敗させない)。
+//
+// 顔・指紋認証まで済ませた後にlogin-verifyが失敗した場合(削除済みのパスキーを
+// 選んだ等、理由は区別しない方針のまま)は、黙って取り直さず1回だけ案内してから
+// 待機に戻る。
+//
+// get()がAbortError以外ですぐ失敗した場合・429(IPレート制限)が返った場合は
+// 空回りを避けるためループ自体を止める。取り直す場合も必ずRETRY_DELAY_MS以上の
+// 間隔を空ける。
+//
+// 抜けるのは、ログイン成功(ページ遷移するため実質終了)・パスワード送信による
+// 中断(stopPasskeyConditionalLogin())・契約が確認できない・上記の「空回り防止」の
+// いずれかに該当したときだけ。
 async function runPasskeyConditionalLoginLoop() {
+  const CHALLENGE_REFRESH_MS = 1000 * 60 * 4; // サーバー側のチャレンジTTL(5分)より前
+  const RETRY_DELAY_MS = 1000 * 3; // 取り直しの最低間隔
+
   for (;;) {
     let nonce;
     let decodedOptions;
     try {
       const optionsResponse = await fetch('/api/webauthn/login-options', { method: 'POST' });
-      if (!optionsResponse.ok) return; // IPレート制限等。パスワードでのログインは引き続き使える
+      if (!optionsResponse.ok) return; // 429等。空回りを避けて止める(パスワードは引き続き使える)
       const data = await optionsResponse.json();
       nonce = data.nonce;
       decodedOptions = decodeRequestOptions(data.options);
@@ -4586,21 +4613,35 @@ async function runPasskeyConditionalLoginLoop() {
     }
 
     passkeyConditionalAbortController = new AbortController();
+    const refreshTimer = setTimeout(() => {
+      if (passkeyConditionalAbortController) passkeyConditionalAbortController.abort();
+    }, CHALLENGE_REFRESH_MS);
+
     let credential;
     try {
-      credential = await navigator.credentials.get({
-        publicKey: decodedOptions,
-        mediation: 'conditional',
-        signal: passkeyConditionalAbortController.signal,
-      });
+      try {
+        credential = await navigator.credentials.get({
+          publicKey: decodedOptions,
+          mediation: 'conditional',
+          signal: passkeyConditionalAbortController.signal,
+        });
+      } finally {
+        clearTimeout(refreshTimer);
+      }
     } catch (err) {
-      // stopPasskeyConditionalLogin()による中断(パスワード送信)はそのまま終了する。
-      if (err && err.name === 'AbortError') return;
-      // それ以外(チャレンジの有効期限切れ・ユーザーがUI上で選択を終えた等)は
-      // 新しいチャレンジを取り直して続ける。
-      continue;
+      if (err && err.name === 'AbortError') {
+        if (passkeyConditionalStopRequested) {
+          passkeyConditionalStopRequested = false;
+          return; // パスワード送信による中断
+        }
+        // チャレンジの期限前リフレッシュによる自前のabort()。取り直す。
+        await sleep(RETRY_DELAY_MS);
+        continue;
+      }
+      // AbortError以外ですぐ失敗を返した場合は空回りを避けるため止める。
+      return;
     }
-    if (!credential) continue;
+    if (!credential) return;
 
     try {
       const verifyResponse = await fetch('/api/webauthn/login-verify', {
@@ -4608,6 +4649,9 @@ async function runPasskeyConditionalLoginLoop() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ response: encodeAuthenticationCredential(credential), nonce }),
       });
+
+      if (verifyResponse.status === 429) return; // 空回りを避けるため止める
+
       const data = await verifyResponse.json();
 
       if (!verifyResponse.ok) {
@@ -4616,9 +4660,10 @@ async function runPasskeyConditionalLoginLoop() {
           document.getElementById('login-signup-suggest').style.display = 'block';
           return; // 契約状態の問題は取り直しても解決しないため、ここで終了する
         }
-        // PASSKEY_LOGIN_FAILED(チャレンジ期限切れ・削除済み等、理由を区別できない)は
-        // エラー表示をせず、黙って新しいチャレンジを取り直す(選び直しの手間が増えるだけで、
-        // 利用者にとって分かりやすい案内にはならないため)。
+        // 顔・指紋認証までは済ませたが検証に失敗した(削除済みのパスキーを選んだ等、
+        // 理由は区別しない)。黙って取り直さず、1回だけ案内してから待機に戻る。
+        showError(document.getElementById('login-error'), '顔・指紋でログインできませんでした。パスワードでログインしてください');
+        await sleep(RETRY_DELAY_MS);
         continue;
       }
 
@@ -4627,7 +4672,7 @@ async function runPasskeyConditionalLoginLoop() {
       window.location.replace(window.location.pathname);
       return;
     } catch (err) {
-      continue;
+      return;
     }
   }
 }
