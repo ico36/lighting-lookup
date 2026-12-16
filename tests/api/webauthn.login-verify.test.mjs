@@ -76,7 +76,7 @@ test('正常系(非admin): 200・token・quotaを返し、counter・lastUsedAt�
   assert.ok(typeof record.lastUsedAt === 'number' && record.lastUsedAt > 0);
 });
 
-test('正常系(admin): 200・admin:trueを返す(Stripeへの照会をスキップ)', async () => {
+test('正常系(admin): 200・admin:trueを返す(getSubscriptionStateCached()のADMIN_EMAILSバイパスにより、Stripeへの照会が一切発生しない)', async () => {
   await seedPasskey(ADMIN_EMAIL, 'cred-admin-1');
   const nonce = await saveAuthenticationChallenge('challenge-admin');
 
@@ -85,6 +85,13 @@ test('正常系(admin): 200・admin:trueを返す(Stripeへの照会をスキッ
 
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.admin, true);
+
+  // api/login.jsのADMIN_EMAILSテスト(tests/api/login.test.mjs)と同じ確認。
+  // getSubscriptionStateCached()がisAdminEmail()で即返すため、customers.list等が
+  // 一切呼ばれていないはず(api/webauthn/login-verify.jsもapi/login.jsと同じ
+  // getSubscriptionStateCached()をそのまま呼んでいるだけで、個別のバイパス処理は
+  // 書いていない)。
+  assert.deepEqual(fakeStripe.__getCallLog(), []);
 });
 
 test('チャレンジが無効(期限切れ・未発行・二重使用)な場合は401 PASSKEY_LOGIN_FAILED', async () => {
