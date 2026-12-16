@@ -1753,6 +1753,15 @@
         <button class="btn-primary" id="settings-save-btn" style="width:100%;" onclick="saveCompanyInfo('settings')">保存</button>
       </div>
     </div>
+
+    <!-- 顔・指紋でログイン（パスキー）。会社情報の保存とは独立した機能のため、
+         追加・削除はその場で即時反映する(「保存」ボタンの対象には含めない)。 -->
+    <div class="modal-section-label">顔・指紋でログイン（パスキー）</div>
+    <div style="font-size:12px;color:var(--text2);margin-bottom:10px;line-height:1.6;">この端末に顔認証・指紋認証を登録すると、次回からパスワードの入力なしでログインできます。すべて削除してもパスワードでログインできます。</div>
+    <div id="settings-passkey-list" style="margin-bottom:10px;"></div>
+    <div id="settings-passkey-error" style="display:none;color:var(--error);font-size:13px;margin-bottom:10px;"></div>
+    <button type="button" id="settings-passkey-add-btn" onclick="addSettingsPasskey()"
+      style="background: none; border: 1px solid var(--border); color: var(--text); padding: 8px 16px; border-radius: 6px; font-size: 13px; cursor: pointer; font-family: inherit;">＋ 追加する</button>
   </div>
 </div>
 
@@ -4266,10 +4275,187 @@ function openCompanySettings() {
   document.getElementById('company-settings-overlay').classList.add('open');
   refreshSettingsPendingDowngrade();
   refreshSettingsMemberNo();
+  refreshSettingsPasskeys();
 }
 
 function closeCompanySettings() {
   document.getElementById('company-settings-overlay').classList.remove('open');
+}
+
+// ===== パスキー(WebAuthn) =====
+// サーバー(@simplewebauthn/server)はbase64url文字列でオプション・検証結果を
+// やり取りするが、ブラウザのnavigator.credentials.create()/get()はArrayBuffer
+// (Uint8Array)を要求する。npmパッケージ(@simplewebauthn/browser)は使わず
+// (フロントはindex.html一枚・npm不使用という方針のため)、この変換だけを
+// 自前の小さなヘルパーで行う。
+
+function base64urlToUint8Array(base64url) {
+  const padding = '='.repeat((4 - (base64url.length % 4)) % 4);
+  const base64 = (base64url + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
+
+function uint8ArrayToBase64url(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let str = '';
+  for (let i = 0; i < bytes.byteLength; i++) str += String.fromCharCode(bytes[i]);
+  return btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// サーバーのgenerateRegistrationOptions()が返すJSON(challenge・user.id・
+// excludeCredentials[].idがbase64url文字列)を、navigator.credentials.create()に
+// そのまま渡せる形(ArrayBuffer)に変換する。
+function decodeCreationOptions(options) {
+  return {
+    ...options,
+    challenge: base64urlToUint8Array(options.challenge),
+    user: { ...options.user, id: base64urlToUint8Array(options.user.id) },
+    excludeCredentials: (options.excludeCredentials || []).map((c) => ({ ...c, id: base64urlToUint8Array(c.id) })),
+  };
+}
+
+// navigator.credentials.create()が返すPublicKeyCredentialを、サーバーの
+// verifyRegistrationResponse()が期待するJSON形式(RegistrationResponseJSON)に変換する。
+function encodeRegistrationCredential(credential) {
+  const response = credential.response;
+  return {
+    id: credential.id,
+    rawId: uint8ArrayToBase64url(credential.rawId),
+    type: credential.type,
+    clientExtensionResults: credential.getClientExtensionResults(),
+    response: {
+      clientDataJSON: uint8ArrayToBase64url(response.clientDataJSON),
+      attestationObject: uint8ArrayToBase64url(response.attestationObject),
+      transports: typeof response.getTransports === 'function' ? response.getTransports() : undefined,
+    },
+  };
+}
+
+function isPasskeySupported() {
+  return !!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create);
+}
+
+function formatPasskeyDate(epochMs) {
+  if (!epochMs) return '未使用';
+  const d = new Date(epochMs);
+  return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function renderSettingsPasskeyList(passkeys) {
+  const listEl = document.getElementById('settings-passkey-list');
+  if (passkeys.length === 0) {
+    listEl.innerHTML = `<div style="font-size:12px;color:var(--text2);">登録済みのパスキーはありません</div>`;
+    return;
+  }
+
+  listEl.innerHTML = passkeys.map((p) => `
+    <div style="display:flex;justify-content:space-between;align-items:center;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:8px;">
+      <div>
+        <div style="font-size:13px;font-weight:600;">${escapeHtml(p.deviceLabel)}</div>
+        <div style="font-size:11px;color:var(--text2);margin-top:2px;">登録日: ${formatPasskeyDate(p.createdAt)}　最終利用: ${formatPasskeyDate(p.lastUsedAt)}</div>
+      </div>
+      <button type="button" onclick="deleteSettingsPasskey('${escapeHtml(p.credentialID)}')"
+        style="background:none;border:1px solid var(--border);color:var(--error);padding:4px 10px;border-radius:6px;font-size:12px;cursor:pointer;font-family:inherit;flex-shrink:0;margin-left:10px;">削除</button>
+    </div>
+  `).join('');
+}
+
+async function refreshSettingsPasskeys() {
+  const listEl = document.getElementById('settings-passkey-list');
+  const addBtn = document.getElementById('settings-passkey-add-btn');
+  if (!listEl) return;
+
+  if (!isPasskeySupported()) {
+    listEl.innerHTML = `<div style="font-size:12px;color:var(--text2);">このブラウザは顔・指紋でのログインに対応していません</div>`;
+    if (addBtn) addBtn.style.display = 'none';
+    return;
+  }
+  if (addBtn) addBtn.style.display = 'inline-block';
+
+  try {
+    const response = await authFetch('/api/webauthn/passkeys');
+    if (response.status === 401) {
+      handleSessionExpired(closeCompanySettings);
+      return;
+    }
+    if (!response.ok) {
+      listEl.innerHTML = `<div style="font-size:12px;color:var(--error);">読み込みに失敗しました</div>`;
+      return;
+    }
+    const data = await response.json();
+    renderSettingsPasskeyList(data.passkeys || []);
+  } catch (err) {
+    listEl.innerHTML = `<div style="font-size:12px;color:var(--error);">通信エラーが発生しました</div>`;
+  }
+}
+
+async function addSettingsPasskey() {
+  const errorEl = document.getElementById('settings-passkey-error');
+  hideError(errorEl);
+
+  // 端末の名前は任意(空ならサーバー側でデフォルトの「パスキー」になる)。
+  const label = (window.prompt('この端末の名前を入力してください（例：iPhone、会社のPC）', '') || '').trim();
+
+  try {
+    const optionsResponse = await authFetch('/api/webauthn/register-options', { method: 'POST' });
+    if (optionsResponse.status === 401) {
+      handleSessionExpired(closeCompanySettings);
+      return;
+    }
+    if (!optionsResponse.ok) {
+      showError(errorEl, 'パスキーの登録準備に失敗しました');
+      return;
+    }
+    const { options } = await optionsResponse.json();
+
+    const credential = await navigator.credentials.create({ publicKey: decodeCreationOptions(options) });
+
+    const verifyResponse = await authFetch('/api/webauthn/register-verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ response: encodeRegistrationCredential(credential), deviceLabel: label }),
+    });
+    if (!verifyResponse.ok) {
+      showError(errorEl, 'パスキーの登録に失敗しました');
+      return;
+    }
+
+    await refreshSettingsPasskeys();
+  } catch (err) {
+    // ユーザーがOS側のダイアログでキャンセルした場合(NotAllowedError)は
+    // エラー表示しない(明示的な中断であり、失敗ではないため)。
+    if (err && err.name === 'NotAllowedError') return;
+    showError(errorEl, 'パスキーの登録に失敗しました');
+  }
+}
+
+async function deleteSettingsPasskey(credentialID) {
+  if (!confirm('このパスキーを削除しますか？')) return;
+
+  const errorEl = document.getElementById('settings-passkey-error');
+  hideError(errorEl);
+
+  try {
+    const response = await authFetch('/api/webauthn/passkeys', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ credentialID }),
+    });
+    if (response.status === 401) {
+      handleSessionExpired(closeCompanySettings);
+      return;
+    }
+    if (!response.ok) {
+      showError(errorEl, '削除に失敗しました');
+      return;
+    }
+    await refreshSettingsPasskeys();
+  } catch (err) {
+    showError(errorEl, '通信エラーが発生しました');
+  }
 }
 
 // ===== ヘルプ =====
