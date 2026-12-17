@@ -29,6 +29,7 @@ const strings = new Map();
 const lists = new Map();
 const zsets = new Map();
 const sets = new Map();
+const hashes = new Map(); // key -> Map(field -> value)。lib/passkeyStore.jsのHSET/HGET/HGETALL/HDEL用
 // TTLは実タイマーで自動失効させない(テストが実時間の経過を待たずに済むように)。
 // 「TTL経過後」を検証したいテストは __expireKey() で明示的に消す。ここではあくまで
 // 「いつ失効する予定か」を記録するだけ(__getTTLSeconds() での確認用)。
@@ -215,6 +216,47 @@ async function zrange(key, startArg, stopArg, opts = {}) {
   return entries.slice(startArg, end).map(([member]) => member);
 }
 
+// lib/passkeyStore.js の passkeys:{email} 用。本物のUpstash/Redisと同様、
+// 最後のフィールドをHDELするとキー自体が消える(空Hashは存在しない扱い)。
+function getHash(key) {
+  if (!hashes.has(key)) hashes.set(key, new Map());
+  return hashes.get(key);
+}
+
+async function hset(key, fieldValues) {
+  const h = getHash(key);
+  let added = 0;
+  for (const [field, value] of Object.entries(fieldValues)) {
+    if (!h.has(field)) added++;
+    h.set(field, value);
+  }
+  return added;
+}
+
+async function hget(key, field) {
+  const h = hashes.get(key);
+  if (!h || !h.has(field)) return null;
+  return h.get(field);
+}
+
+// 本物のUpstash/Redisと同様、存在しないキー(空Hash含む)はnullを返す。
+async function hgetall(key) {
+  const h = hashes.get(key);
+  if (!h || h.size === 0) return null;
+  return Object.fromEntries(h.entries());
+}
+
+async function hdel(key, ...fields) {
+  const h = hashes.get(key);
+  if (!h) return 0;
+  let removed = 0;
+  for (const field of fields) {
+    if (h.delete(field)) removed++;
+  }
+  if (h.size === 0) hashes.delete(key);
+  return removed;
+}
+
 function pipeline() {
   const queue = [];
   const chain = {
@@ -223,6 +265,8 @@ function pipeline() {
     zrem: (...args) => { queue.push(() => zrem(...args)); return chain; },
     rpush: (...args) => { queue.push(() => rpush(...args)); return chain; },
     del: (...args) => { queue.push(() => del(...args)); return chain; },
+    hset: (...args) => { queue.push(() => hset(...args)); return chain; },
+    hdel: (...args) => { queue.push(() => hdel(...args)); return chain; },
     async exec() {
       const results = [];
       for (const task of queue) results.push(await task());
@@ -234,7 +278,7 @@ function pipeline() {
 
 export const redis = {
   get, getdel, set, incr, expire, del, rpush, lrange, zadd, zrem, zcard, zrange, scan, pipeline, mget,
-  sadd, srem, smembers, scard,
+  sadd, srem, smembers, scard, hset, hget, hgetall, hdel,
 };
 
 export function __resetFakeRedis() {
@@ -242,6 +286,7 @@ export function __resetFakeRedis() {
   lists.clear();
   zsets.clear();
   sets.clear();
+  hashes.clear();
   ttls.clear();
   delFailureKeys.clear();
 }

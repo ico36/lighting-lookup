@@ -638,6 +638,33 @@
     cursor: pointer;
   }
 
+  /* パスキー案内バナー。case-limit-noticeと同じ固定配置の考え方だが、エラーでは
+     ないお知らせのため枠線・文字色は赤系ではなく通常色にする(✕ボタンは
+     .case-limit-closeをそのまま使い回す)。 */
+  .passkey-prompt-notice {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    z-index: 190;
+    max-width: 600px;
+    margin: 0 auto;
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    padding: 16px;
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.6;
+  }
+  .passkey-prompt-notice-body {
+    flex: 1;
+  }
+
   /* ===== プランのアップグレード ===== */
 
   /* 案件数の上限通知(#case-limit-notice, z-index:200)は「×か案件作成成功」でしか
@@ -1388,7 +1415,7 @@
       ご契約時に登録したメールアドレスとパスワードを入力してください。
     </p>
     <div style="margin-bottom:10px;">
-      <input type="email" id="login-email-input" autocomplete="username" placeholder="メールアドレス" style="width:100%;" />
+      <input type="email" id="login-email-input" autocomplete="username webauthn" placeholder="メールアドレス" style="width:100%;" />
     </div>
     <div class="model-input-wrap">
       <input type="password" id="login-password-input" autocomplete="current-password" placeholder="パスワード" />
@@ -1753,6 +1780,15 @@
         <button class="btn-primary" id="settings-save-btn" style="width:100%;" onclick="saveCompanyInfo('settings')">保存</button>
       </div>
     </div>
+
+    <!-- 顔・指紋でログイン（パスキー）。会社情報の保存とは独立した機能のため、
+         追加・削除はその場で即時反映する(「保存」ボタンの対象には含めない)。 -->
+    <div class="modal-section-label">顔・指紋でログイン（パスキー）</div>
+    <div style="font-size:12px;color:var(--text2);margin-bottom:10px;line-height:1.6;">この端末に顔認証・指紋認証を登録すると、次回からパスワードの入力なしでログインできます。すべて削除してもパスワードでログインできます。</div>
+    <div id="settings-passkey-list" style="margin-bottom:10px;"></div>
+    <div id="settings-passkey-error" style="display:none;color:var(--error);font-size:13px;margin-bottom:10px;"></div>
+    <button type="button" id="settings-passkey-add-btn" onclick="addSettingsPasskey()"
+      style="background: none; border: 1px solid var(--border); color: var(--text); padding: 8px 16px; border-radius: 6px; font-size: 13px; cursor: pointer; font-family: inherit;">＋ 追加する</button>
   </div>
 </div>
 
@@ -2102,6 +2138,20 @@
   <button type="button" class="case-limit-close" onclick="closeCaseLimitNotice()" aria-label="閉じる">✕</button>
 </div>
 
+<!-- パスキー案内バナー。ログイン後のメイン画面でだけ表示する(checkCompanyAndRoute()の
+     maybeShowPasskeyPrompt()参照)。表示可否(初回/30日後の2回目まで/それ以降は出さない・
+     登録済みなら出さない)はapi/webauthn/prompt.jsがアカウント単位で判定する。 -->
+<div id="passkey-prompt-notice" class="passkey-prompt-notice" style="display:none;">
+  <div class="passkey-prompt-notice-body">
+    <div id="passkey-prompt-message"></div>
+    <div id="passkey-prompt-actions" style="margin-top:12px;display:flex;gap:8px;">
+      <button type="button" class="btn-primary" style="flex:1;" onclick="acceptPasskeyPrompt()">設定する</button>
+      <button type="button" style="flex:1;background:none;border:1px solid var(--border);color:var(--text);padding:8px 16px;border-radius:6px;font-size:13px;cursor:pointer;font-family:inherit;" onclick="dismissPasskeyPrompt()">今はしない</button>
+    </div>
+  </div>
+  <button type="button" class="case-limit-close" onclick="closePasskeyPromptNotice()" aria-label="閉じる">✕</button>
+</div>
+
 <script>
 function getSessionToken() {
   return localStorage.getItem('session_token') || '';
@@ -2185,6 +2235,10 @@ async function handleLoginSubmit() {
   const password = document.getElementById('login-password-input').value;
   if (!email || !password) return;
 
+  // 待機中のconditional UI(パスキー)の要求を中断する。中断せずに進むと、
+  // パスキー側のエラー表示とパスワード側のエラー表示が重なって出ることがある。
+  stopPasskeyConditionalLogin();
+
   const btn = document.getElementById('login-btn');
   const errorEl = document.getElementById('login-error');
   const passwordNotSetBtn = document.getElementById('login-password-not-set-btn');
@@ -2238,6 +2292,10 @@ async function handleLoginSubmit() {
       showError(errorEl, '通信エラーが発生しました。もう一度お試しください。');
     }
   }, 'ログイン中...');
+
+  // パスワードでのログインが失敗に終わった場合(成功時はページ遷移するため、
+  // ここに到達する前に画面が切り替わる)、中断したconditional UIを再度有効にする。
+  startPasskeyConditionalLogin();
 }
 
 // ログインフォームから「パスワードを忘れた方」画面へ切り替える。入力済みの
@@ -4171,6 +4229,7 @@ async function checkCompanyAndRoute() {
       document.getElementById('company-setup-gate').style.display = 'none';
       document.getElementById('app-main').style.display = 'block';
       renderEstimateCompanyDisplay();
+      maybeShowPasskeyPrompt();
     }
   } catch (err) {
     showLoginGate('通信エラーが発生しました。もう一度お試しください。');
@@ -4266,10 +4325,425 @@ function openCompanySettings() {
   document.getElementById('company-settings-overlay').classList.add('open');
   refreshSettingsPendingDowngrade();
   refreshSettingsMemberNo();
+  refreshSettingsPasskeys();
 }
 
 function closeCompanySettings() {
   document.getElementById('company-settings-overlay').classList.remove('open');
+}
+
+// ===== パスキー(WebAuthn) =====
+// サーバー(@simplewebauthn/server)はbase64url文字列でオプション・検証結果を
+// やり取りするが、ブラウザのnavigator.credentials.create()/get()はArrayBuffer
+// (Uint8Array)を要求する。npmパッケージ(@simplewebauthn/browser)は使わず
+// (フロントはindex.html一枚・npm不使用という方針のため)、この変換だけを
+// 自前の小さなヘルパーで行う。
+
+function base64urlToUint8Array(base64url) {
+  const padding = '='.repeat((4 - (base64url.length % 4)) % 4);
+  const base64 = (base64url + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  return bytes;
+}
+
+function uint8ArrayToBase64url(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let str = '';
+  for (let i = 0; i < bytes.byteLength; i++) str += String.fromCharCode(bytes[i]);
+  return btoa(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// サーバーのgenerateRegistrationOptions()が返すJSON(challenge・user.id・
+// excludeCredentials[].idがbase64url文字列)を、navigator.credentials.create()に
+// そのまま渡せる形(ArrayBuffer)に変換する。
+function decodeCreationOptions(options) {
+  return {
+    ...options,
+    challenge: base64urlToUint8Array(options.challenge),
+    user: { ...options.user, id: base64urlToUint8Array(options.user.id) },
+    excludeCredentials: (options.excludeCredentials || []).map((c) => ({ ...c, id: base64urlToUint8Array(c.id) })),
+  };
+}
+
+// navigator.credentials.create()が返すPublicKeyCredentialを、サーバーの
+// verifyRegistrationResponse()が期待するJSON形式(RegistrationResponseJSON)に変換する。
+function encodeRegistrationCredential(credential) {
+  const response = credential.response;
+  return {
+    id: credential.id,
+    rawId: uint8ArrayToBase64url(credential.rawId),
+    type: credential.type,
+    clientExtensionResults: credential.getClientExtensionResults(),
+    response: {
+      clientDataJSON: uint8ArrayToBase64url(response.clientDataJSON),
+      attestationObject: uint8ArrayToBase64url(response.attestationObject),
+      transports: typeof response.getTransports === 'function' ? response.getTransports() : undefined,
+    },
+  };
+}
+
+function isPasskeySupported() {
+  return !!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create);
+}
+
+function formatPasskeyDate(epochMs) {
+  if (!epochMs) return '未使用';
+  const d = new Date(epochMs);
+  return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function renderSettingsPasskeyList(passkeys) {
+  const listEl = document.getElementById('settings-passkey-list');
+  if (passkeys.length === 0) {
+    listEl.innerHTML = `<div style="font-size:12px;color:var(--text2);">登録済みのパスキーはありません</div>`;
+    return;
+  }
+
+  listEl.innerHTML = passkeys.map((p) => `
+    <div style="display:flex;justify-content:space-between;align-items:center;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:8px;">
+      <div>
+        <div style="font-size:13px;font-weight:600;">${escapeHtml(p.deviceLabel)}</div>
+        <div style="font-size:11px;color:var(--text2);margin-top:2px;">登録日: ${formatPasskeyDate(p.createdAt)}　最終利用: ${formatPasskeyDate(p.lastUsedAt)}</div>
+      </div>
+      <button type="button" onclick="deleteSettingsPasskey('${escapeHtml(p.credentialID)}')"
+        style="background:none;border:1px solid var(--border);color:var(--error);padding:4px 10px;border-radius:6px;font-size:12px;cursor:pointer;font-family:inherit;flex-shrink:0;margin-left:10px;">削除</button>
+    </div>
+  `).join('');
+}
+
+async function refreshSettingsPasskeys() {
+  const listEl = document.getElementById('settings-passkey-list');
+  const addBtn = document.getElementById('settings-passkey-add-btn');
+  if (!listEl) return;
+
+  if (!isPasskeySupported()) {
+    listEl.innerHTML = `<div style="font-size:12px;color:var(--text2);">このブラウザは顔・指紋でのログインに対応していません</div>`;
+    if (addBtn) addBtn.style.display = 'none';
+    return;
+  }
+  if (addBtn) addBtn.style.display = 'inline-block';
+
+  try {
+    const response = await authFetch('/api/webauthn/passkeys');
+    if (response.status === 401) {
+      handleSessionExpired(closeCompanySettings);
+      return;
+    }
+    if (!response.ok) {
+      listEl.innerHTML = `<div style="font-size:12px;color:var(--error);">読み込みに失敗しました</div>`;
+      return;
+    }
+    const data = await response.json();
+    renderSettingsPasskeyList(data.passkeys || []);
+  } catch (err) {
+    listEl.innerHTML = `<div style="font-size:12px;color:var(--error);">通信エラーが発生しました</div>`;
+  }
+}
+
+async function addSettingsPasskey() {
+  const errorEl = document.getElementById('settings-passkey-error');
+  hideError(errorEl);
+
+  // 端末の名前は任意(空ならサーバー側でデフォルトの「パスキー」になる)。
+  const label = (window.prompt('この端末の名前を入力してください（例：iPhone、会社のPC）', '') || '').trim();
+
+  try {
+    const optionsResponse = await authFetch('/api/webauthn/register-options', { method: 'POST' });
+    if (optionsResponse.status === 401) {
+      handleSessionExpired(closeCompanySettings);
+      return;
+    }
+    if (!optionsResponse.ok) {
+      showError(errorEl, 'パスキーの登録準備に失敗しました');
+      return;
+    }
+    const { options } = await optionsResponse.json();
+
+    const credential = await navigator.credentials.create({ publicKey: decodeCreationOptions(options) });
+
+    const verifyResponse = await authFetch('/api/webauthn/register-verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ response: encodeRegistrationCredential(credential), deviceLabel: label }),
+    });
+    if (!verifyResponse.ok) {
+      showError(errorEl, 'パスキーの登録に失敗しました');
+      return;
+    }
+
+    await refreshSettingsPasskeys();
+  } catch (err) {
+    // ユーザーがOS側のダイアログでキャンセルした場合(NotAllowedError)は
+    // エラー表示しない(明示的な中断であり、失敗ではないため)。
+    if (err && err.name === 'NotAllowedError') return;
+    showError(errorEl, 'パスキーの登録に失敗しました');
+  }
+}
+
+async function deleteSettingsPasskey(credentialID) {
+  if (!confirm('このパスキーを削除しますか？')) return;
+
+  const errorEl = document.getElementById('settings-passkey-error');
+  hideError(errorEl);
+
+  try {
+    const response = await authFetch('/api/webauthn/passkeys', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ credentialID }),
+    });
+    if (response.status === 401) {
+      handleSessionExpired(closeCompanySettings);
+      return;
+    }
+    if (!response.ok) {
+      showError(errorEl, '削除に失敗しました');
+      return;
+    }
+    await refreshSettingsPasskeys();
+  } catch (err) {
+    showError(errorEl, '通信エラーが発生しました');
+  }
+}
+
+// ===== パスキー(WebAuthn) ログイン画面(conditional UI)・案内バナー =====
+
+// サーバーのgenerateAuthenticationOptions()が返すJSON(challenge・
+// allowCredentials[].idがbase64url文字列)を、navigator.credentials.get()に
+// そのまま渡せる形(ArrayBuffer)に変換する。usernamelessのためallowCredentialsは
+// 通常空(api/webauthn/login-options.js参照)。
+function decodeRequestOptions(options) {
+  return {
+    ...options,
+    challenge: base64urlToUint8Array(options.challenge),
+    allowCredentials: (options.allowCredentials || []).map((c) => ({ ...c, id: base64urlToUint8Array(c.id) })),
+  };
+}
+
+// navigator.credentials.get()が返すPublicKeyCredentialを、サーバーの
+// verifyAuthenticationResponse()が期待するJSON形式(AuthenticationResponseJSON)に変換する。
+function encodeAuthenticationCredential(credential) {
+  const response = credential.response;
+  return {
+    id: credential.id,
+    rawId: uint8ArrayToBase64url(credential.rawId),
+    type: credential.type,
+    clientExtensionResults: credential.getClientExtensionResults(),
+    response: {
+      clientDataJSON: uint8ArrayToBase64url(response.clientDataJSON),
+      authenticatorData: uint8ArrayToBase64url(response.authenticatorData),
+      signature: uint8ArrayToBase64url(response.signature),
+      userHandle: response.userHandle ? uint8ArrayToBase64url(response.userHandle) : undefined,
+    },
+  };
+}
+
+// ログイン画面を開いている間、conditional UI(メール欄のautocomplete候補)を
+// 有効にし続けるためのAbortController。パスワードでのログイン送信時に
+// stopPasskeyConditionalLogin()で中断する(エラー表示が重ならないようにするため)。
+let passkeyConditionalAbortController = null;
+
+// true の間にAbortErrorを受け取ったら、それはstopPasskeyConditionalLogin()
+// (パスワード送信)による中断だと判定する。チャレンジの期限前リフレッシュ
+// (下記CHALLENGE_REFRESH_MS)による自前のabort()と区別するためのフラグ。
+let passkeyConditionalStopRequested = false;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// ログイン画面が表示されたとき(#login-gateを表示する分岐、DOMContentLoaded参照)に
+// 一度だけ呼ぶ。対応ブラウザでだけconditional UIのループを開始する。
+async function startPasskeyConditionalLogin() {
+  if (!window.PublicKeyCredential || typeof PublicKeyCredential.isConditionalMediationAvailable !== 'function') return;
+  try {
+    if (!(await PublicKeyCredential.isConditionalMediationAvailable())) return;
+  } catch (err) {
+    return;
+  }
+  passkeyConditionalStopRequested = false;
+  runPasskeyConditionalLoginLoop();
+}
+
+// パスワードでのログイン送信時に呼ぶ。待機中のnavigator.credentials.get()を中断する。
+function stopPasskeyConditionalLogin() {
+  if (passkeyConditionalAbortController) {
+    passkeyConditionalStopRequested = true;
+    passkeyConditionalAbortController.abort();
+    passkeyConditionalAbortController = null;
+  }
+}
+
+// mediation:'conditional'のnavigator.credentials.get()は、一度解決(成功/失敗)すると
+// 再度呼び直すまでメール欄の候補が出なくなる。そのため、以下のループで繰り返し
+// 呼び直し続ける。
+//
+// チャレンジ(サーバー側TTL5分)の期限切れは、失敗を待ってから取り直すのではなく、
+// 利用者が何も操作しないままCHALLENGE_REFRESH_MS(期限より前)が経過した時点で
+// 自前のabort()を行い、新しいチャレンジで取り直す(期限切れで失敗させない)。
+//
+// 顔・指紋認証まで済ませた後にlogin-verifyが失敗した場合(削除済みのパスキーを
+// 選んだ等、理由は区別しない方針のまま)は、黙って取り直さず1回だけ案内してから
+// 待機に戻る。
+//
+// get()がAbortError以外ですぐ失敗した場合・429(IPレート制限)が返った場合は
+// 空回りを避けるためループ自体を止める。取り直す場合も必ずRETRY_DELAY_MS以上の
+// 間隔を空ける。
+//
+// 抜けるのは、ログイン成功(ページ遷移するため実質終了)・パスワード送信による
+// 中断(stopPasskeyConditionalLogin())・契約が確認できない・上記の「空回り防止」の
+// いずれかに該当したときだけ。
+async function runPasskeyConditionalLoginLoop() {
+  const CHALLENGE_REFRESH_MS = 1000 * 60 * 4; // サーバー側のチャレンジTTL(5分)より前
+  const RETRY_DELAY_MS = 1000 * 3; // 取り直しの最低間隔
+
+  for (;;) {
+    let nonce;
+    let decodedOptions;
+    try {
+      const optionsResponse = await fetch('/api/webauthn/login-options', { method: 'POST' });
+      if (!optionsResponse.ok) return; // 429等。空回りを避けて止める(パスワードは引き続き使える)
+      const data = await optionsResponse.json();
+      nonce = data.nonce;
+      decodedOptions = decodeRequestOptions(data.options);
+    } catch (err) {
+      return;
+    }
+
+    passkeyConditionalAbortController = new AbortController();
+    const refreshTimer = setTimeout(() => {
+      if (passkeyConditionalAbortController) passkeyConditionalAbortController.abort();
+    }, CHALLENGE_REFRESH_MS);
+
+    let credential;
+    try {
+      try {
+        credential = await navigator.credentials.get({
+          publicKey: decodedOptions,
+          mediation: 'conditional',
+          signal: passkeyConditionalAbortController.signal,
+        });
+      } finally {
+        clearTimeout(refreshTimer);
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        if (passkeyConditionalStopRequested) {
+          passkeyConditionalStopRequested = false;
+          return; // パスワード送信による中断
+        }
+        // チャレンジの期限前リフレッシュによる自前のabort()。取り直す。
+        await sleep(RETRY_DELAY_MS);
+        continue;
+      }
+      // AbortError以外ですぐ失敗を返した場合は空回りを避けるため止める。
+      return;
+    }
+    if (!credential) return;
+
+    try {
+      const verifyResponse = await fetch('/api/webauthn/login-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ response: encodeAuthenticationCredential(credential), nonce }),
+      });
+
+      if (verifyResponse.status === 429) return; // 空回りを避けるため止める
+
+      const data = await verifyResponse.json();
+
+      if (!verifyResponse.ok) {
+        if (data.code === 'SUBSCRIPTION_INACTIVE') {
+          showError(document.getElementById('login-error'), data.error);
+          document.getElementById('login-signup-suggest').style.display = 'block';
+          return; // 契約状態の問題は取り直しても解決しないため、ここで終了する
+        }
+        // 顔・指紋認証までは済ませたが検証に失敗した(削除済みのパスキーを選んだ等、
+        // 理由は区別しない)。黙って取り直さず、1回だけ案内してから待機に戻る。
+        showError(document.getElementById('login-error'), '顔・指紋でログインできませんでした。パスワードでログインしてください');
+        await sleep(RETRY_DELAY_MS);
+        continue;
+      }
+
+      localStorage.setItem('session_token', data.token);
+      // パスワードログイン(handleLoginSubmit())と同じくページ自体を再読み込みする。
+      window.location.replace(window.location.pathname);
+      return;
+    } catch (err) {
+      return;
+    }
+  }
+}
+
+// ログイン後のメイン画面を表示した直後に呼ぶ(checkCompanyAndRoute()参照)。
+// 表示可否はapi/webauthn/prompt.js(アカウント単位、初回/30日後の2回目まで)が
+// 判定する。パスキー非対応ブラウザでは出さない(isPasskeySupported()参照)。
+async function maybeShowPasskeyPrompt() {
+  if (!isPasskeySupported()) return;
+
+  try {
+    const response = await authFetch('/api/webauthn/prompt');
+    if (!response.ok) return;
+    const data = await response.json();
+    if (!data.show) return;
+
+    document.getElementById('passkey-prompt-message').textContent =
+      '顔認証・指紋認証でログインできるようになりました。設定すると、次からパスワードの入力がいりません。';
+    document.getElementById('passkey-prompt-actions').style.display = 'flex';
+    document.getElementById('passkey-prompt-notice').style.display = 'flex';
+  } catch (err) {
+    // バナーが出せなくても機能に支障はないため、ここでは無視する
+  }
+}
+
+function closePasskeyPromptNotice() {
+  document.getElementById('passkey-prompt-notice').style.display = 'none';
+}
+
+// 「今はしない」。短い案内に差し替えてから閉じる(自動で消える)。
+async function dismissPasskeyPrompt() {
+  document.getElementById('passkey-prompt-actions').style.display = 'none';
+  document.getElementById('passkey-prompt-message').textContent =
+    'あとから設定画面の「顔・指紋でログイン（パスキー）」でいつでも設定できます';
+
+  setTimeout(closePasskeyPromptNotice, 4000);
+
+  try {
+    await authFetch('/api/webauthn/prompt', { method: 'POST' });
+  } catch (err) {
+    // 記録に失敗しても次回また出るだけなので、ここでは無視する
+  }
+}
+
+// 「設定する」。設定画面のaddSettingsPasskey()と同じ登録処理を行い、
+// 成功したときだけバナーを閉じる(端末名はここでは聞かない。設定画面から
+// 追加した場合とは異なり、バナーからの登録はデフォルトの名前になる)。
+async function acceptPasskeyPrompt() {
+  try {
+    const optionsResponse = await authFetch('/api/webauthn/register-options', { method: 'POST' });
+    if (optionsResponse.status === 401) {
+      handleSessionExpired();
+      return;
+    }
+    if (!optionsResponse.ok) return;
+    const { options } = await optionsResponse.json();
+
+    const credential = await navigator.credentials.create({ publicKey: decodeCreationOptions(options) });
+
+    const verifyResponse = await authFetch('/api/webauthn/register-verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ response: encodeRegistrationCredential(credential) }),
+    });
+    if (!verifyResponse.ok) return;
+
+    closePasskeyPromptNotice();
+  } catch (err) {
+    // ユーザーがOS側のダイアログでキャンセルした場合も含め、バナーはそのままにする
+    // (設定画面からいつでも追加できるため、ここでエラー表示はしない)。
+  }
 }
 
 // ===== ヘルプ =====
@@ -6447,6 +6921,10 @@ window.addEventListener('DOMContentLoaded', () => {
     showResetPasswordGate(resetToken);
   } else if (getSessionToken()) {
     checkCompanyAndRoute();
+  } else {
+    // ログイン画面を表示する場合だけ、メール欄のconditional UI(パスキー候補)を
+    // 有効にする(対応ブラウザのみ、startPasskeyConditionalLogin()内で判定)。
+    startPasskeyConditionalLogin();
   }
 
   // ?helpパラメータ(値を問わない)でヘルプモーダルを開く。ログイン前でも開ける

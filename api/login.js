@@ -10,12 +10,8 @@
 
 import { getClientIp, isLoginAttemptLimited, recordLoginFailure, resetLoginAttempts } from '../lib/rateLimit';
 import { redisKey } from '../lib/redis';
-import { isAdminEmail } from '../lib/adminEmails';
-import { createSessionToken } from './_auth';
+import { finalizeSessionLogin } from './_auth';
 import { getSubscriptionStateCached } from '../lib/subscription';
-import { readQuota } from '../lib/quota';
-import { getTosConsent, isTosConsentCurrent, detectAndRecordCheckoutConsent } from '../lib/legalConsent';
-import { assignMemberNoIfMissing, hasMemberNo } from '../lib/memberNo';
 import { getPasswordRecord } from '../lib/passwordStore';
 import { verifyPassword } from '../lib/password';
 
@@ -89,30 +85,9 @@ export default async function handler(req, res) {
     });
   }
 
-  const admin = isAdminEmail(normalizedEmail);
-
-  // Checkoutのconsent_collectionで既に同意済みなら、ログイン後の確認ゲートを
-  // 二重に出さないようここで検出・記録しておく(旧OTP方式のrequest-otpが行っていた
-  // 処理をこの単一ステップのログインへ移設)。失敗してもログイン自体は継続する
-  // (detectAndRecordCheckoutConsent()内で吸収済み)。
-  if (!admin && !isTosConsentCurrent(await getTosConsent(normalizedEmail))) {
-    await detectAndRecordCheckoutConsent(normalizedEmail);
-  }
-
-  // 会員番号の採番フォールバック。旧OTP方式のverify-otpと同じ保険(Webhookが
-  // 届かなかった場合用)。管理者はStripe顧客を持たないため対象外。
-  // 失敗してもログイン自体は継続する。
-  if (!admin) {
-    try {
-      if (!(await hasMemberNo(normalizedEmail))) {
-        await assignMemberNoIfMissing(normalizedEmail);
-      }
-    } catch (err) {
-      console.error(`[login] ${normalizedEmail} の会員番号採番に失敗しました:`, err);
-    }
-  }
-
-  const token = createSessionToken(normalizedEmail);
-  const quota = await readQuota({ email: normalizedEmail, limits, period, campaign });
+  // 契約確認後の共通処理(ADMIN_EMAILSバイパス・ToS同意の自動検出・会員番号採番・
+  // セッショントークン発行)はapi/_auth.jsのfinalizeSessionLogin()に集約してある
+  // (api/reset-password.js・api/webauthn/login-verify.jsと共有)。
+  const { admin, token, quota } = await finalizeSessionLogin(normalizedEmail, { limits, period, campaign });
   return res.status(200).json({ success: true, admin, token, quota });
 }

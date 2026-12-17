@@ -143,11 +143,46 @@ const LIB_STATS_SNAPSHOTS_JS = path.join(REPO_ROOT, 'lib', 'statsSnapshots.js');
 // (lib/welcomeEmail.jsと同じ方式)。lib/statsWeeklyEmail.js自体は本物のまま読み込む。
 const LIB_STATS_WEEKLY_EMAIL_JS = path.join(REPO_ROOT, 'lib', 'statsWeeklyEmail.js');
 
+// lib/passkeyStore.js が読む `./redis`(passkeys:{email}・passkeyOwner:{credentialID}・
+// 登録/ログイン各チャレンジの読み書き)も同じフェイクへ。lib/passkeyStore.js自体は
+// 本物のまま読み込む(HSET/HGET/HGETALL/HDELの分岐ロジックをフェイクにしないため)。
+const LIB_PASSKEY_STORE_JS = path.join(REPO_ROOT, 'lib', 'passkeyStore.js');
+
+// lib/passkeyPrompt.js が読む `./redis`(passkeyPrompt:{email}の読み書き)も同じ
+// フェイクへ。lib/passkeyPrompt.js自体は本物のまま読み込む。
+const LIB_PASSKEY_PROMPT_JS = path.join(REPO_ROOT, 'lib', 'passkeyPrompt.js');
+
+// api/webauthn/register-options.js・register-verify.js・passkeys.js・prompt.js が
+// 読む `../_auth` をフェイクへ。これらはapi/company.js・api/cases/*と同じ考え方
+// (「誰でログイン中か」はテスト側が直接差し込みたい設定であり、本題のパスキー
+// ロジックの検証対象ではないため)。api/webauthn/login-verify.jsは対象外
+// (finalizeSessionLogin()を本物のまま検証したいため、api/login.jsと同じ扱い)。
+const WEBAUTHN_REGISTER_OPTIONS_JS = path.join(REPO_ROOT, 'api', 'webauthn', 'register-options.js');
+const WEBAUTHN_REGISTER_VERIFY_JS = path.join(REPO_ROOT, 'api', 'webauthn', 'register-verify.js');
+const WEBAUTHN_PASSKEYS_JS = path.join(REPO_ROOT, 'api', 'webauthn', 'passkeys.js');
+const WEBAUTHN_PROMPT_JS = path.join(REPO_ROOT, 'api', 'webauthn', 'prompt.js');
+
+// api/webauthn/login-options.js・login-verify.js が読む `../../lib/redis`
+// (IP単位レート制限のredisKey組み立て)も同じフェイクへ。api/cron/process-cases.jsと
+// 同じ深さ(api/配下1階層)のため、specifierは同じ`../../lib/redis`になる。
+const WEBAUTHN_LOGIN_OPTIONS_JS = path.join(REPO_ROOT, 'api', 'webauthn', 'login-options.js');
+const WEBAUTHN_LOGIN_VERIFY_JS = path.join(REPO_ROOT, 'api', 'webauthn', 'login-verify.js');
+
 export async function resolve(specifier, context, nextResolve) {
   // 1. Stripe SDK 全体をフェイクへ。実SDKは一切ロードしない
   //    （ネットワークに出ず、呼び出し内容をテストが検証できるようにするため）。
   if (specifier === 'stripe') {
     return { url: new URL('stripe.mjs', FAKES_DIR).href, shortCircuit: true };
+  }
+
+  // 1b. @simplewebauthn/server 本体・/helpers サブパスも同じ考え方で丸ごとフェイクへ。
+  // 本物の署名検証(暗号処理)はテストで再現する意味が無く、呼び出し引数と結果の
+  // 組み立てだけをapi/webauthn/*.js側のロジックとして検証したいため。
+  if (specifier === '@simplewebauthn/server') {
+    return { url: new URL('simplewebauthn-server.mjs', FAKES_DIR).href, shortCircuit: true };
+  }
+  if (specifier === '@simplewebauthn/server/helpers') {
+    return { url: new URL('simplewebauthn-server-helpers.mjs', FAKES_DIR).href, shortCircuit: true };
   }
 
   // 2. api/checkout.js・api/company.js が読む `./_auth` をフェイクへ。
@@ -161,9 +196,20 @@ export async function resolve(specifier, context, nextResolve) {
   }
 
   // 2b. api/cases/ 配下の `../_auth` も同じフェイクへ(工程P3-2)。
+  // api/webauthn/register-options.js・register-verify.js・passkeys.js・prompt.js
+  // の `../_auth` も同じ考え方でフェイクへ(WEBAUTHN_REGISTER_OPTIONS_JS等定義部の
+  // コメント参照)。
   if (specifier === '../_auth' && context.parentURL) {
     const parentPath = fileURLToPath(context.parentURL);
-    if (parentPath === CASES_ID_JS || parentPath === CASES_INDEX_JS || parentPath === CASES_ARCHIVE_JS) {
+    if (
+      parentPath === CASES_ID_JS ||
+      parentPath === CASES_INDEX_JS ||
+      parentPath === CASES_ARCHIVE_JS ||
+      parentPath === WEBAUTHN_REGISTER_OPTIONS_JS ||
+      parentPath === WEBAUTHN_REGISTER_VERIFY_JS ||
+      parentPath === WEBAUTHN_PASSKEYS_JS ||
+      parentPath === WEBAUTHN_PROMPT_JS
+    ) {
       return { url: new URL('auth.mjs', FAKES_DIR).href, shortCircuit: true };
     }
   }
@@ -189,7 +235,9 @@ export async function resolve(specifier, context, nextResolve) {
       parentPath === LIB_QUOTA_JS ||
       parentPath === LIB_CONTRACT_STATS_JS ||
       parentPath === LIB_STATS_SNAPSHOTS_JS ||
-      parentPath === LIB_STATS_WEEKLY_EMAIL_JS
+      parentPath === LIB_STATS_WEEKLY_EMAIL_JS ||
+      parentPath === LIB_PASSKEY_STORE_JS ||
+      parentPath === LIB_PASSKEY_PROMPT_JS
     ) {
       return { url: new URL('redis.mjs', FAKES_DIR).href, shortCircuit: true };
     }
@@ -214,11 +262,16 @@ export async function resolve(specifier, context, nextResolve) {
     }
   }
 
-  // 2e-2. api/cron/process-cases.js が読む `../../lib/redis` も同じフェイクへ。
-  // 理由はCRON_PROCESS_CASES_JS定義部のコメント参照。
+  // 2e-2. api/cron/process-cases.js・api/webauthn/login-options.js・
+  // login-verify.js が読む `../../lib/redis` も同じフェイクへ。理由は
+  // CRON_PROCESS_CASES_JS・WEBAUTHN_LOGIN_OPTIONS_JS等定義部のコメント参照。
   if (specifier === '../../lib/redis' && context.parentURL) {
     const parentPath = fileURLToPath(context.parentURL);
-    if (parentPath === CRON_PROCESS_CASES_JS) {
+    if (
+      parentPath === CRON_PROCESS_CASES_JS ||
+      parentPath === WEBAUTHN_LOGIN_OPTIONS_JS ||
+      parentPath === WEBAUTHN_LOGIN_VERIFY_JS
+    ) {
       return { url: new URL('redis.mjs', FAKES_DIR).href, shortCircuit: true };
     }
   }
