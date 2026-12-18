@@ -4567,15 +4567,23 @@ function encodeAuthenticationCredential(credential) {
   };
 }
 
-// ログイン画面を開いている間、conditional UI(メール欄のautocomplete候補)を
-// 有効にし続けるためのAbortController。パスワードでのログイン送信時に
-// stopPasskeyConditionalLogin()で中断する(エラー表示が重ならないようにするため)。
+// ログイン画面を開いている間、conditional UI(メール欄のautocomplete候補)を有効にし
+// 続けるためのAbortController。navigator.credentials.get()の待機中にだけ値を持つ
+// (fetch待ち・sleep待ちの間はnull)。
 let passkeyConditionalAbortController = null;
 
-// true の間にAbortErrorを受け取ったら、それはstopPasskeyConditionalLogin()
-// (パスワード送信)による中断だと判定する。チャレンジの期限前リフレッシュ
-// (下記CHALLENGE_REFRESH_MS)による自前のabort()と区別するためのフラグ。
-let passkeyConditionalStopRequested = false;
+// stopPasskeyConditionalLogin()を呼ぶたびに値を進める「世代」。ループの各周回は
+// 開始時に受け取った世代番号を持ち続け、await の直後ごとに現在の世代と比較する。
+// 不一致ならその時点で中断されたと分かるため即return する。
+//
+// 【なぜAbortControllerの有無だけで判定しないのか】旧実装は
+// 「passkeyConditionalAbortControllerがあればabort()する」方式だったが、ループが
+// fetch('/api/webauthn/login-options')の応答待ちや、取り直し前のsleep(3秒)の間は
+// このAbortControllerがnullのため、その瞬間にstopPasskeyConditionalLogin()を呼んでも
+// 何も起きず、ループが生き残ってしまう(パスワードでログインした後もlogin-optionsが
+// 呼ばれ続ける不具合につながる。KYノート側(ky-form)のPreview確認で実際に発生した)。
+// 世代番号はどの待機中に停止が呼ばれても確実に効くようにするためのもの。
+let passkeyConditionalGeneration = 0;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -4590,14 +4598,16 @@ async function startPasskeyConditionalLogin() {
   } catch (err) {
     return;
   }
-  passkeyConditionalStopRequested = false;
-  runPasskeyConditionalLoginLoop();
+  const myGeneration = ++passkeyConditionalGeneration;
+  runPasskeyConditionalLoginLoop(myGeneration);
 }
 
-// パスワードでのログイン送信時に呼ぶ。待機中のnavigator.credentials.get()を中断する。
+// パスワードでのログイン送信時に呼ぶ。世代を進めて、今走っているループ(どの待機
+// フェーズにいても)を次のチェック地点で終わらせる。navigator.credentials.get()の
+// 待機中であれば、AbortControllerも直接中断する。
 function stopPasskeyConditionalLogin() {
+  passkeyConditionalGeneration += 1;
   if (passkeyConditionalAbortController) {
-    passkeyConditionalStopRequested = true;
     passkeyConditionalAbortController.abort();
     passkeyConditionalAbortController = null;
   }
@@ -4620,29 +4630,32 @@ function stopPasskeyConditionalLogin() {
 // 間隔を空ける。
 //
 // 抜けるのは、ログイン成功(ページ遷移するため実質終了)・パスワード送信による
-// 中断(stopPasskeyConditionalLogin())・契約が確認できない・上記の「空回り防止」の
-// いずれかに該当したときだけ。
-async function runPasskeyConditionalLoginLoop() {
+// 中断(stopPasskeyConditionalLogin()、myGenerationの不一致で検出)・契約が
+// 確認できない・上記の「空回り防止」のいずれかに該当したときだけ。
+async function runPasskeyConditionalLoginLoop(myGeneration) {
   const CHALLENGE_REFRESH_MS = 1000 * 60 * 4; // サーバー側のチャレンジTTL(5分)より前
   const RETRY_DELAY_MS = 1000 * 3; // 取り直しの最低間隔
 
   for (;;) {
+    if (myGeneration !== passkeyConditionalGeneration) return;
+
     let nonce;
     let decodedOptions;
     try {
       const optionsResponse = await fetch('/api/webauthn/login-options', { method: 'POST' });
+      if (myGeneration !== passkeyConditionalGeneration) return; // fetch待ちの間に停止された
       if (!optionsResponse.ok) return; // 429等。空回りを避けて止める(パスワードは引き続き使える)
       const data = await optionsResponse.json();
+      if (myGeneration !== passkeyConditionalGeneration) return;
       nonce = data.nonce;
       decodedOptions = decodeRequestOptions(data.options);
     } catch (err) {
       return;
     }
 
-    passkeyConditionalAbortController = new AbortController();
-    const refreshTimer = setTimeout(() => {
-      if (passkeyConditionalAbortController) passkeyConditionalAbortController.abort();
-    }, CHALLENGE_REFRESH_MS);
+    const abortController = new AbortController();
+    passkeyConditionalAbortController = abortController;
+    const refreshTimer = setTimeout(() => abortController.abort(), CHALLENGE_REFRESH_MS);
 
     let credential;
     try {
@@ -4650,24 +4663,26 @@ async function runPasskeyConditionalLoginLoop() {
         credential = await navigator.credentials.get({
           publicKey: decodedOptions,
           mediation: 'conditional',
-          signal: passkeyConditionalAbortController.signal,
+          signal: abortController.signal,
         });
       } finally {
         clearTimeout(refreshTimer);
+        if (passkeyConditionalAbortController === abortController) passkeyConditionalAbortController = null;
       }
     } catch (err) {
+      // 世代が変わっていれば、abortの種類(タイマーか停止か)に関わらず中断で確定。
+      if (myGeneration !== passkeyConditionalGeneration) return;
       if (err && err.name === 'AbortError') {
-        if (passkeyConditionalStopRequested) {
-          passkeyConditionalStopRequested = false;
-          return; // パスワード送信による中断
-        }
-        // チャレンジの期限前リフレッシュによる自前のabort()。取り直す。
+        // 世代が変わっていない=停止ではなく、チャレンジの期限前リフレッシュによる
+        // 自前のabort()。取り直す。
         await sleep(RETRY_DELAY_MS);
+        if (myGeneration !== passkeyConditionalGeneration) return; // sleep中の停止
         continue;
       }
       // AbortError以外ですぐ失敗を返した場合は空回りを避けるため止める。
       return;
     }
+    if (myGeneration !== passkeyConditionalGeneration) return;
     if (!credential) return;
 
     try {
@@ -4676,10 +4691,12 @@ async function runPasskeyConditionalLoginLoop() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ response: encodeAuthenticationCredential(credential), nonce }),
       });
+      if (myGeneration !== passkeyConditionalGeneration) return;
 
       if (verifyResponse.status === 429) return; // 空回りを避けるため止める
 
       const data = await verifyResponse.json();
+      if (myGeneration !== passkeyConditionalGeneration) return;
 
       if (!verifyResponse.ok) {
         if (data.code === 'SUBSCRIPTION_INACTIVE') {
@@ -4691,6 +4708,7 @@ async function runPasskeyConditionalLoginLoop() {
         // 理由は区別しない)。黙って取り直さず、1回だけ案内してから待機に戻る。
         showError(document.getElementById('login-error'), '顔・指紋でログインできませんでした。パスワードでログインしてください');
         await sleep(RETRY_DELAY_MS);
+        if (myGeneration !== passkeyConditionalGeneration) return;
         continue;
       }
 
