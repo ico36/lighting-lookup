@@ -1787,6 +1787,10 @@
     <div style="font-size:12px;color:var(--text2);margin-bottom:10px;line-height:1.6;">この端末に顔認証・指紋認証を登録すると、次回からパスワードの入力なしでログインできます。すべて削除してもパスワードでログインできます。</div>
     <div id="settings-passkey-list" style="margin-bottom:10px;"></div>
     <div id="settings-passkey-error" style="display:none;color:var(--error);font-size:13px;margin-bottom:10px;"></div>
+    <!-- 削除直後の案内(同じ名前のパスキーが端末側に残り得る旨)。自動では消さず、
+         次の追加・削除、または設定画面を閉じるまで表示したままにする
+         (closeCompanySettings()・addSettingsPasskey()・deleteSettingsPasskey()参照)。 -->
+    <div id="settings-passkey-notice" style="display:none;color:var(--text2);font-size:13px;margin-bottom:10px;line-height:1.6;"></div>
     <button type="button" id="settings-passkey-add-btn" onclick="addSettingsPasskey()"
       style="background: none; border: 1px solid var(--border); color: var(--text); padding: 8px 16px; border-radius: 6px; font-size: 13px; cursor: pointer; font-family: inherit;">＋ 追加する</button>
   </div>
@@ -4330,6 +4334,7 @@ function openCompanySettings() {
 
 function closeCompanySettings() {
   document.getElementById('company-settings-overlay').classList.remove('open');
+  hideError(document.getElementById('settings-passkey-notice'));
 }
 
 // ===== パスキー(WebAuthn) =====
@@ -4473,6 +4478,7 @@ async function refreshSettingsPasskeys() {
 async function addSettingsPasskey() {
   const errorEl = document.getElementById('settings-passkey-error');
   hideError(errorEl);
+  hideError(document.getElementById('settings-passkey-notice'));
 
   const label = detectDeviceLabel(navigator.userAgent);
 
@@ -4513,7 +4519,9 @@ async function deleteSettingsPasskey(credentialID) {
   if (!confirm('このパスキーを削除しますか？')) return;
 
   const errorEl = document.getElementById('settings-passkey-error');
+  const noticeEl = document.getElementById('settings-passkey-notice');
   hideError(errorEl);
+  hideError(noticeEl);
 
   try {
     const response = await authFetch('/api/webauthn/passkeys', {
@@ -4530,6 +4538,12 @@ async function deleteSettingsPasskey(credentialID) {
       return;
     }
     await refreshSettingsPasskeys();
+    // 端末側(iCloudキーチェーン等)には、サーバーでの削除が自動では伝わらない。
+    // userIDを固定する前に登録されていたパスキーは、登録し直しても端末上で
+    // 上書きされず別エントリとして残ることがあるため、自動では消さず次の
+    // 追加・削除または画面を閉じるまで案内を出し続ける
+    // (closeCompanySettings()・このtry節の先頭・addSettingsPasskey()の先頭で消す)。
+    showError(noticeEl, '削除しました。端末の「パスワード」設定に同じ名前のパスキーが残っていれば、そちらも削除してください');
   } catch (err) {
     showError(errorEl, '通信エラーが発生しました');
   }
