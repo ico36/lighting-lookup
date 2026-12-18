@@ -4388,6 +4388,34 @@ function isPasskeySupported() {
   return !!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create);
 }
 
+// パスキー登録時の端末名を、利用者に入力させずnavigator.userAgentから自動で付ける
+// (設定画面・案内バナーのどちらから登録しても同じ名前になるよう、登録処理の
+// 両方からこの関数を呼ぶ)。OSが判別できなければ「この端末」。ブラウザが判別できない
+// 場合はOS名のみ(例: 単に「iPhone」)にする(該当するOSはあるが未知のブラウザ、という
+// 中途半端な状態でも「この端末」まで丸めない方が有用なため)。
+// 判定順序の注意: ChromeのUAには"Safari/"も含まれ、EdgeのUAには"Chrome/"と"Safari/"の
+// 両方が含まれるため、Edge→Chrome→Firefox→Safariの順で見る(逆にすると誤判定する)。
+function detectDeviceLabel(userAgent) {
+  const ua = userAgent || '';
+
+  let os = null;
+  if (/iPhone/.test(ua)) os = 'iPhone';
+  else if (/iPad/.test(ua)) os = 'iPad';
+  else if (/Android/.test(ua)) os = 'Android';
+  else if (/Macintosh|Mac OS X/.test(ua)) os = 'Mac';
+  else if (/Windows/.test(ua)) os = 'Windows';
+
+  if (!os) return 'この端末';
+
+  let browser = null;
+  if (/Edg\//.test(ua)) browser = 'Edge';
+  else if (/Chrome\//.test(ua)) browser = 'Chrome';
+  else if (/Firefox\//.test(ua)) browser = 'Firefox';
+  else if (/Safari\//.test(ua)) browser = 'Safari';
+
+  return browser ? `${os}（${browser}）` : os;
+}
+
 function formatPasskeyDate(epochMs) {
   if (!epochMs) return '未使用';
   const d = new Date(epochMs);
@@ -4446,8 +4474,7 @@ async function addSettingsPasskey() {
   const errorEl = document.getElementById('settings-passkey-error');
   hideError(errorEl);
 
-  // 端末の名前は任意(空ならサーバー側でデフォルトの「パスキー」になる)。
-  const label = (window.prompt('この端末の名前を入力してください（例：iPhone、会社のPC）', '') || '').trim();
+  const label = detectDeviceLabel(navigator.userAgent);
 
   try {
     const optionsResponse = await authFetch('/api/webauthn/register-options', { method: 'POST' });
@@ -4717,9 +4744,9 @@ async function dismissPasskeyPrompt() {
   }
 }
 
-// 「設定する」。設定画面のaddSettingsPasskey()と同じ登録処理を行い、
-// 成功したときだけバナーを閉じる(端末名はここでは聞かない。設定画面から
-// 追加した場合とは異なり、バナーからの登録はデフォルトの名前になる)。
+// 「設定する」。設定画面のaddSettingsPasskey()と同じ登録処理を行い、成功したときだけ
+// バナーを閉じる。端末名はここでも聞かず、detectDeviceLabel()で同じ名前を自動で付ける
+// (設定画面から登録した場合と同じ動きにする)。
 async function acceptPasskeyPrompt() {
   try {
     const optionsResponse = await authFetch('/api/webauthn/register-options', { method: 'POST' });
@@ -4735,7 +4762,7 @@ async function acceptPasskeyPrompt() {
     const verifyResponse = await authFetch('/api/webauthn/register-verify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ response: encodeRegistrationCredential(credential) }),
+      body: JSON.stringify({ response: encodeRegistrationCredential(credential), deviceLabel: detectDeviceLabel(navigator.userAgent) }),
     });
     if (!verifyResponse.ok) return;
 
