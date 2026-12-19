@@ -2397,7 +2397,13 @@ async function sendPasswordSetupEmail() {
   }, '送信中...');
 }
 
+// ログアウト・セッション切れ・/api/companyのエラー等、ページを読み込み直さずに
+// ログイン画面へ戻る経路はすべてここを通る(呼び出し元一覧はstartPasskeyConditionalLogin()
+// のコメント参照)。呼ばれるたびに無条件でconditional UIのループを止めてから
+// 再度始めることで、「ループが一度も始まらないままログイン画面が表示される」状態を
+// 作らない(ky-formのhideAllSections()→showAuth()と同じ考え方)。
 function showLoginGate(message) {
+  stopPasskeyConditionalLogin();
   localStorage.removeItem('session_token');
   document.getElementById('app-main').style.display = 'none';
   document.getElementById('tos-gate').style.display = 'none';
@@ -2408,6 +2414,7 @@ function showLoginGate(message) {
   if (message) {
     showError(document.getElementById('login-error'), message);
   }
+  startPasskeyConditionalLogin();
 }
 
 // セッション失効(401)時の共通処理。呼び出し側ごとに異なるモーダルを閉じてから
@@ -2427,6 +2434,9 @@ const RESET_PASSWORD_HEADING_BY_PURPOSE = { initial: 'パスワードを設定',
 // GET /api/reset-password?token=...でリンクの有効性を確認し、有効なら入力フォームを、
 // 無効(期限切れ・使用済み・不正)なら案内文+導線だけを出す。
 async function showResetPasswordGate(token) {
+  // ページを読み込み直さずにlogin-gateを隠すため、conditional UIのループが裏で
+  // 動き続けないよう明示的に止める(この画面ではパスキーのログイン候補は不要)。
+  stopPasskeyConditionalLogin();
   document.getElementById('login-gate').style.display = 'none';
   document.getElementById('tos-gate').style.display = 'none';
   document.getElementById('company-setup-gate').style.display = 'none';
@@ -4193,6 +4203,11 @@ const LOGO_ALLOWED_TYPES = ['image/png', 'image/jpeg', 'image/svg+xml'];
 
 // ログイン成功後に呼び出す。自社情報が未登録なら初回設定画面へ、登録済みならメイン画面へ
 async function checkCompanyAndRoute() {
+  // ページを読み込み直さずにlogin-gateを隠すため、conditional UIのループが裏で
+  // 動き続けないよう明示的に止める(401等でshowLoginGate()に戻る場合はそちらが
+  // 改めて始める。ここで成功してアプリ画面へ進む場合は、以後は不要なループを
+  // 残さないためにもこの時点で止めておく)。
+  stopPasskeyConditionalLogin();
   document.getElementById('login-gate').style.display = 'none';
 
   try {
