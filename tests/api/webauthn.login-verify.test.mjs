@@ -3,13 +3,13 @@
 // (finalizeSessionLogin()を本物のまま検証したいため、api/login.jsと同じ方針)。
 // @simplewebauthn/serverはフェイク、Stripeもフェイク(契約確認の再現用)。
 
-import { test, beforeEach } from 'node:test';
+import { test, beforeEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 
 import handler from '../../api/webauthn/login-verify.js';
 import { fakeReq, fakeRes } from '../support/fakeHttp.mjs';
 import * as fakeStripe from '../support/fakes/stripe.mjs';
-import { __resetFakeRedis } from '../support/fakes/redis.mjs';
+import { __resetFakeRedis, redis, redisKey } from '../support/fakes/redis.mjs';
 import * as fakeWebauthn from '../support/fakes/simplewebauthn-server.mjs';
 import { savePasskey, getPasskeyRecord, saveAuthenticationChallenge } from '../../lib/passkeyStore.js';
 import { decodeSessionToken } from '../../api/_auth.js';
@@ -74,6 +74,23 @@ test('正常系(非admin): 200・token・quotaを返し、counter・lastUsedAt�
   const record = await getPasskeyRecord(EMAIL, CREDENTIAL_ID);
   assert.equal(record.counter, 1); // フェイクのnewCounter = counter+1
   assert.ok(typeof record.lastUsedAt === 'number' && record.lastUsedAt > 0);
+});
+
+// 工程4: userIDをアカウントごとに固定する変更(api/webauthn/register-options.js)は
+// login-verify.jsの検証には一切関与しない(credentialID・publicKey・counterだけを
+// 見る)ことの回帰。userIDを固定する対応より前に登録された既存のパスキー
+// (webauthnUserId:{email}キーがまだ無い状態)でも、ログインには影響しないことを
+// 確認する(本番の既存利用者のパスキーが引き続き使えるかの確認)。
+test('webauthnUserId:{email}キーが存在しない(userID固定より前に登録された想定)既存パスキーでもログインできる', async () => {
+  await seedPasskey();
+  assert.equal(await redis.get(redisKey('webauthnUserId', EMAIL)), null);
+
+  const nonce = await saveAuthenticationChallenge('challenge-abc');
+  const res = fakeRes();
+  await handler(req({ response: sampleResponse(), nonce }), res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.success, true);
 });
 
 test('正常系(admin): 200・admin:trueを返す(getSubscriptionStateCached()のADMIN_EMAILSバイパスにより、Stripeへの照会が一切発生しない)', async () => {
@@ -165,6 +182,105 @@ test('response・nonceが無い/不正な場合も同じ401 PASSKEY_LOGIN_FAILED
   await handler(req({}), res);
   assert.equal(res.statusCode, 401);
   assert.equal(res.body.code, 'PASSKEY_LOGIN_FAILED');
+});
+
+// 工程4: 失敗段階はサーバーログにだけ残す(利用者への応答は上記までの通り変えない)。
+// credential_idは全体を出さず先頭8文字までに絞る(特定のパスキーを狙い撃ちする
+// 手がかりになり得るため)。
+
+test('チャレンジが無効な場合、失敗段階と先頭8文字だけがconsole.errorに残り、credential_id全体は出ない', async () => {
+  await seedPasskey();
+
+  const errorMock = mock.method(console, 'error', () => {});
+  try {
+    const res = fakeRes();
+    await handler(req({ response: sampleResponse(), nonce: 'not-a-real-nonce' }), res);
+
+    assert.equal(res.statusCode, 401);
+    const logged = errorMock.mock.calls.map((call) => call.arguments.join(' ')).join('\n');
+    assert.match(logged, /チャレンジ無効/);
+    assert.match(logged, /cred-log/); // CREDENTIAL_IDの先頭8文字
+    assert.ok(!logged.includes(CREDENTIAL_ID), 'credential_id全体をログに出してはいけない');
+  } finally {
+    errorMock.mock.restore();
+  }
+});
+
+test('credentialIDが未登録(owner逆引き失敗)の場合、その旨が段階名としてログに残る', async () => {
+  const nonce = await saveAuthenticationChallenge('challenge-abc');
+
+  const errorMock = mock.method(console, 'error', () => {});
+  try {
+    const res = fakeRes();
+    await handler(req({ response: sampleResponse({ id: 'cred-never-registered' }), nonce }), res);
+
+    assert.equal(res.statusCode, 401);
+    const logged = errorMock.mock.calls.map((call) => call.arguments.join(' ')).join('\n');
+    assert.match(logged, /credential_id未登録\(owner逆引き失敗\)/);
+    assert.match(logged, /cred-nev/); // 'cred-never-registered'の先頭8文字
+  } finally {
+    errorMock.mock.restore();
+  }
+});
+
+test('credentialIDがowner逆引きできてもpasskeyのrecordが削除済みの場合、別の段階名でログに残る', async () => {
+  await seedPasskey();
+  // deletePasskey()はownerKeyも一緒に消してしまうため、「owner逆引きだけ生き残って
+  // record(Hashのフィールド)だけ無い」状況は、フェイクredis(tests/support/fakes/redis.mjs)
+  // のhashesを直接操作して再現する(passkeyStore.jsの公開関数だけでは作れないため)。
+  const { redis, redisKey } = await import('../support/fakes/redis.mjs');
+  await redis.hdel(redisKey('passkeys', EMAIL), CREDENTIAL_ID);
+
+  const nonce = await saveAuthenticationChallenge('challenge-abc');
+
+  const errorMock = mock.method(console, 'error', () => {});
+  try {
+    const res = fakeRes();
+    await handler(req({ response: sampleResponse(), nonce }), res);
+
+    assert.equal(res.statusCode, 401);
+    const logged = errorMock.mock.calls.map((call) => call.arguments.join(' ')).join('\n');
+    assert.match(logged, /credential_id未登録\(record削除済み\)/);
+  } finally {
+    errorMock.mock.restore();
+  }
+});
+
+test('verifyAuthenticationResponse()がverified:falseの場合、「署名検証失敗」としてログに残る', async () => {
+  await seedPasskey();
+  const nonce = await saveAuthenticationChallenge('challenge-abc');
+  fakeWebauthn.__setAuthenticationVerifyResult({ verified: false, authenticationInfo: {} });
+
+  const errorMock = mock.method(console, 'error', () => {});
+  try {
+    const res = fakeRes();
+    await handler(req({ response: sampleResponse(), nonce }), res);
+
+    assert.equal(res.statusCode, 401);
+    const logged = errorMock.mock.calls.map((call) => call.arguments.join(' ')).join('\n');
+    assert.match(logged, /署名検証失敗\(verified:false\)/);
+  } finally {
+    errorMock.mock.restore();
+  }
+});
+
+test('verifyAuthenticationResponse()が例外を投げた場合、「署名検証エラー」とerr.name/err.messageがログに残る', async () => {
+  await seedPasskey();
+  const nonce = await saveAuthenticationChallenge('challenge-abc');
+  fakeWebauthn.__setAuthenticationVerifyResult(new Error('boom'));
+
+  const errorMock = mock.method(console, 'error', () => {});
+  try {
+    const res = fakeRes();
+    await handler(req({ response: sampleResponse(), nonce }), res);
+
+    assert.equal(res.statusCode, 401);
+    const logged = errorMock.mock.calls.map((call) => call.arguments.join(' ')).join('\n');
+    assert.match(logged, /署名検証エラー/);
+    assert.match(logged, /boom/);
+  } finally {
+    errorMock.mock.restore();
+  }
 });
 
 test('同じIPから31回目は429になる(IP単位の緩い回数制限、30回/15分)', async () => {

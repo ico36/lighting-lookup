@@ -7,12 +7,13 @@
 //   KV_REST_API_URL, KV_REST_API_TOKEN, SESSION_SECRET (requireAuth経由)
 //
 // Redisキー:
-//   webauthn:challenge:reg:{email} ... lib/passkeyStore.js参照
+//   webauthn:challenge:reg:{email}・webauthnUserId:{email} ... lib/passkeyStore.js参照
 
 import { generateRegistrationOptions } from '@simplewebauthn/server';
+import { isoBase64URL } from '@simplewebauthn/server/helpers';
 import { requireAuth } from '../_auth';
 import { getRpId, RP_NAME } from '../../lib/webauthn';
-import { listPasskeys, saveRegistrationChallenge } from '../../lib/passkeyStore';
+import { listPasskeys, saveRegistrationChallenge, getOrCreateWebauthnUserId } from '../../lib/passkeyStore';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
@@ -27,9 +28,15 @@ export default async function handler(req, res) {
   const existing = await listPasskeys(email);
   const excludeCredentials = existing.map((p) => ({ id: p.credentialID, transports: p.transports }));
 
+  // userIDをアカウントごとに固定する(省略すると@simplewebauthn/serverが毎回ランダムに
+  // 生成してしまい、プラットフォーム認証器から見て再登録のたびに「別アカウント」扱いに
+  // なってしまうため。lib/passkeyStore.jsのgetOrCreateWebauthnUserId()参照)。
+  const userID = isoBase64URL.toBuffer(await getOrCreateWebauthnUserId(email));
+
   const options = await generateRegistrationOptions({
     rpName: RP_NAME,
     rpID: getRpId(),
+    userID,
     userName: email,
     userDisplayName: email,
     excludeCredentials,

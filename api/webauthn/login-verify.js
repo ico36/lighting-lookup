@@ -46,6 +46,20 @@ import { finalizeSessionLogin } from '../_auth';
 // 未認証エンドポイントへの連打を抑えるためのもの)。
 const RATE_LIMIT = 30;
 const RATE_LIMIT_WINDOW_SECONDS = 60 * 15;
+const CREDENTIAL_ID_LOG_PREFIX_LENGTH = 8;
+
+// 利用者への応答はどの段階の失敗も同じ(loginFailedResponse()参照、方針は冒頭コメント
+// 参照)だが、サーバーログにだけ失敗段階とcredentialIDの先頭数文字(全体を出すと
+// ログから特定のパスキーを狙い撃ちする手がかりになり得るため、診断に足りる範囲に
+// 絞る)を残す。原因調査(なりすまし/端末に古いパスキーが残っている等)のための
+// 最小限の記録で、応答内容には一切影響しない。
+function logLoginVerifyFailure(stage, credentialID) {
+  const prefix =
+    typeof credentialID === 'string' && credentialID
+      ? credentialID.slice(0, CREDENTIAL_ID_LOG_PREFIX_LENGTH)
+      : '(不明)';
+  console.error(`[login-verify] 失敗: ${stage} (credential_id先頭: ${prefix})`);
+}
 
 function loginFailedResponse(res) {
   return res.status(401).json({
@@ -77,21 +91,25 @@ export default async function handler(req, res) {
   // 消費(GETDEL)してから検証する。以後に失敗しても同じチャレンジは再利用できない。
   const challenge = await consumeAuthenticationChallenge(nonce);
   if (!challenge) {
+    logLoginVerifyFailure('チャレンジ無効(期限切れ・使用済み・未発行)', response.id);
     return loginFailedResponse(res);
   }
 
   const credentialID = response.id;
   if (typeof credentialID !== 'string' || !credentialID) {
+    logLoginVerifyFailure('credential_id不正', credentialID);
     return loginFailedResponse(res);
   }
 
   const email = await getPasskeyOwnerEmail(credentialID);
   if (!email) {
+    logLoginVerifyFailure('credential_id未登録(owner逆引き失敗)', credentialID);
     return loginFailedResponse(res);
   }
 
   const record = await getPasskeyRecord(email, credentialID);
   if (!record) {
+    logLoginVerifyFailure('credential_id未登録(record削除済み)', credentialID);
     return loginFailedResponse(res);
   }
 
@@ -111,11 +129,12 @@ export default async function handler(req, res) {
       requireUserVerification: true,
     });
   } catch (err) {
-    console.error(`[login-verify] ${email} の検証中にエラーが発生しました:`, err.name, err.message);
+    logLoginVerifyFailure(`署名検証エラー(${err.name}: ${err.message})`, credentialID);
     return loginFailedResponse(res);
   }
 
   if (!verification.verified) {
+    logLoginVerifyFailure('署名検証失敗(verified:false)', credentialID);
     return loginFailedResponse(res);
   }
 

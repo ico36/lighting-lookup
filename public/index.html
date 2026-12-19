@@ -1787,6 +1787,10 @@
     <div style="font-size:12px;color:var(--text2);margin-bottom:10px;line-height:1.6;">この端末に顔認証・指紋認証を登録すると、次回からパスワードの入力なしでログインできます。すべて削除してもパスワードでログインできます。</div>
     <div id="settings-passkey-list" style="margin-bottom:10px;"></div>
     <div id="settings-passkey-error" style="display:none;color:var(--error);font-size:13px;margin-bottom:10px;"></div>
+    <!-- 削除直後の案内(同じ名前のパスキーが端末側に残り得る旨)。自動では消さず、
+         次の追加・削除、または設定画面を閉じるまで表示したままにする
+         (closeCompanySettings()・addSettingsPasskey()・deleteSettingsPasskey()参照)。 -->
+    <div id="settings-passkey-notice" style="display:none;color:var(--text2);font-size:13px;margin-bottom:10px;line-height:1.6;"></div>
     <button type="button" id="settings-passkey-add-btn" onclick="addSettingsPasskey()"
       style="background: none; border: 1px solid var(--border); color: var(--text); padding: 8px 16px; border-radius: 6px; font-size: 13px; cursor: pointer; font-family: inherit;">＋ 追加する</button>
   </div>
@@ -2393,7 +2397,13 @@ async function sendPasswordSetupEmail() {
   }, '送信中...');
 }
 
+// ログアウト・セッション切れ・/api/companyのエラー等、ページを読み込み直さずに
+// ログイン画面へ戻る経路はすべてここを通る(呼び出し元一覧はstartPasskeyConditionalLogin()
+// のコメント参照)。呼ばれるたびに無条件でconditional UIのループを止めてから
+// 再度始めることで、「ループが一度も始まらないままログイン画面が表示される」状態を
+// 作らない(ky-formのhideAllSections()→showAuth()と同じ考え方)。
 function showLoginGate(message) {
+  stopPasskeyConditionalLogin();
   localStorage.removeItem('session_token');
   document.getElementById('app-main').style.display = 'none';
   document.getElementById('tos-gate').style.display = 'none';
@@ -2404,6 +2414,7 @@ function showLoginGate(message) {
   if (message) {
     showError(document.getElementById('login-error'), message);
   }
+  startPasskeyConditionalLogin();
 }
 
 // セッション失効(401)時の共通処理。呼び出し側ごとに異なるモーダルを閉じてから
@@ -2423,6 +2434,9 @@ const RESET_PASSWORD_HEADING_BY_PURPOSE = { initial: 'パスワードを設定',
 // GET /api/reset-password?token=...でリンクの有効性を確認し、有効なら入力フォームを、
 // 無効(期限切れ・使用済み・不正)なら案内文+導線だけを出す。
 async function showResetPasswordGate(token) {
+  // ページを読み込み直さずにlogin-gateを隠すため、conditional UIのループが裏で
+  // 動き続けないよう明示的に止める(この画面ではパスキーのログイン候補は不要)。
+  stopPasskeyConditionalLogin();
   document.getElementById('login-gate').style.display = 'none';
   document.getElementById('tos-gate').style.display = 'none';
   document.getElementById('company-setup-gate').style.display = 'none';
@@ -4189,6 +4203,11 @@ const LOGO_ALLOWED_TYPES = ['image/png', 'image/jpeg', 'image/svg+xml'];
 
 // ログイン成功後に呼び出す。自社情報が未登録なら初回設定画面へ、登録済みならメイン画面へ
 async function checkCompanyAndRoute() {
+  // ページを読み込み直さずにlogin-gateを隠すため、conditional UIのループが裏で
+  // 動き続けないよう明示的に止める(401等でshowLoginGate()に戻る場合はそちらが
+  // 改めて始める。ここで成功してアプリ画面へ進む場合は、以後は不要なループを
+  // 残さないためにもこの時点で止めておく)。
+  stopPasskeyConditionalLogin();
   document.getElementById('login-gate').style.display = 'none';
 
   try {
@@ -4330,6 +4349,7 @@ function openCompanySettings() {
 
 function closeCompanySettings() {
   document.getElementById('company-settings-overlay').classList.remove('open');
+  hideError(document.getElementById('settings-passkey-notice'));
 }
 
 // ===== パスキー(WebAuthn) =====
@@ -4386,6 +4406,34 @@ function encodeRegistrationCredential(credential) {
 
 function isPasskeySupported() {
   return !!(window.PublicKeyCredential && navigator.credentials && navigator.credentials.create);
+}
+
+// パスキー登録時の端末名を、利用者に入力させずnavigator.userAgentから自動で付ける
+// (設定画面・案内バナーのどちらから登録しても同じ名前になるよう、登録処理の
+// 両方からこの関数を呼ぶ)。OSが判別できなければ「この端末」。ブラウザが判別できない
+// 場合はOS名のみ(例: 単に「iPhone」)にする(該当するOSはあるが未知のブラウザ、という
+// 中途半端な状態でも「この端末」まで丸めない方が有用なため)。
+// 判定順序の注意: ChromeのUAには"Safari/"も含まれ、EdgeのUAには"Chrome/"と"Safari/"の
+// 両方が含まれるため、Edge→Chrome→Firefox→Safariの順で見る(逆にすると誤判定する)。
+function detectDeviceLabel(userAgent) {
+  const ua = userAgent || '';
+
+  let os = null;
+  if (/iPhone/.test(ua)) os = 'iPhone';
+  else if (/iPad/.test(ua)) os = 'iPad';
+  else if (/Android/.test(ua)) os = 'Android';
+  else if (/Macintosh|Mac OS X/.test(ua)) os = 'Mac';
+  else if (/Windows/.test(ua)) os = 'Windows';
+
+  if (!os) return 'この端末';
+
+  let browser = null;
+  if (/Edg\//.test(ua)) browser = 'Edge';
+  else if (/Chrome\//.test(ua)) browser = 'Chrome';
+  else if (/Firefox\//.test(ua)) browser = 'Firefox';
+  else if (/Safari\//.test(ua)) browser = 'Safari';
+
+  return browser ? `${os}（${browser}）` : os;
 }
 
 function formatPasskeyDate(epochMs) {
@@ -4445,9 +4493,9 @@ async function refreshSettingsPasskeys() {
 async function addSettingsPasskey() {
   const errorEl = document.getElementById('settings-passkey-error');
   hideError(errorEl);
+  hideError(document.getElementById('settings-passkey-notice'));
 
-  // 端末の名前は任意(空ならサーバー側でデフォルトの「パスキー」になる)。
-  const label = (window.prompt('この端末の名前を入力してください（例：iPhone、会社のPC）', '') || '').trim();
+  const label = detectDeviceLabel(navigator.userAgent);
 
   try {
     const optionsResponse = await authFetch('/api/webauthn/register-options', { method: 'POST' });
@@ -4486,7 +4534,9 @@ async function deleteSettingsPasskey(credentialID) {
   if (!confirm('このパスキーを削除しますか？')) return;
 
   const errorEl = document.getElementById('settings-passkey-error');
+  const noticeEl = document.getElementById('settings-passkey-notice');
   hideError(errorEl);
+  hideError(noticeEl);
 
   try {
     const response = await authFetch('/api/webauthn/passkeys', {
@@ -4503,6 +4553,12 @@ async function deleteSettingsPasskey(credentialID) {
       return;
     }
     await refreshSettingsPasskeys();
+    // 端末側(iCloudキーチェーン等)には、サーバーでの削除が自動では伝わらない。
+    // userIDを固定する前に登録されていたパスキーは、登録し直しても端末上で
+    // 上書きされず別エントリとして残ることがあるため、自動では消さず次の
+    // 追加・削除または画面を閉じるまで案内を出し続ける
+    // (closeCompanySettings()・このtry節の先頭・addSettingsPasskey()の先頭で消す)。
+    showError(noticeEl, '削除しました。端末の「パスワード」設定に同じ名前のパスキーが残っていれば、そちらも削除してください');
   } catch (err) {
     showError(errorEl, '通信エラーが発生しました');
   }
@@ -4540,15 +4596,23 @@ function encodeAuthenticationCredential(credential) {
   };
 }
 
-// ログイン画面を開いている間、conditional UI(メール欄のautocomplete候補)を
-// 有効にし続けるためのAbortController。パスワードでのログイン送信時に
-// stopPasskeyConditionalLogin()で中断する(エラー表示が重ならないようにするため)。
+// ログイン画面を開いている間、conditional UI(メール欄のautocomplete候補)を有効にし
+// 続けるためのAbortController。navigator.credentials.get()の待機中にだけ値を持つ
+// (fetch待ち・sleep待ちの間はnull)。
 let passkeyConditionalAbortController = null;
 
-// true の間にAbortErrorを受け取ったら、それはstopPasskeyConditionalLogin()
-// (パスワード送信)による中断だと判定する。チャレンジの期限前リフレッシュ
-// (下記CHALLENGE_REFRESH_MS)による自前のabort()と区別するためのフラグ。
-let passkeyConditionalStopRequested = false;
+// stopPasskeyConditionalLogin()を呼ぶたびに値を進める「世代」。ループの各周回は
+// 開始時に受け取った世代番号を持ち続け、await の直後ごとに現在の世代と比較する。
+// 不一致ならその時点で中断されたと分かるため即return する。
+//
+// 【なぜAbortControllerの有無だけで判定しないのか】旧実装は
+// 「passkeyConditionalAbortControllerがあればabort()する」方式だったが、ループが
+// fetch('/api/webauthn/login-options')の応答待ちや、取り直し前のsleep(3秒)の間は
+// このAbortControllerがnullのため、その瞬間にstopPasskeyConditionalLogin()を呼んでも
+// 何も起きず、ループが生き残ってしまう(パスワードでログインした後もlogin-optionsが
+// 呼ばれ続ける不具合につながる。KYノート側(ky-form)のPreview確認で実際に発生した)。
+// 世代番号はどの待機中に停止が呼ばれても確実に効くようにするためのもの。
+let passkeyConditionalGeneration = 0;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -4563,14 +4627,16 @@ async function startPasskeyConditionalLogin() {
   } catch (err) {
     return;
   }
-  passkeyConditionalStopRequested = false;
-  runPasskeyConditionalLoginLoop();
+  const myGeneration = ++passkeyConditionalGeneration;
+  runPasskeyConditionalLoginLoop(myGeneration);
 }
 
-// パスワードでのログイン送信時に呼ぶ。待機中のnavigator.credentials.get()を中断する。
+// パスワードでのログイン送信時に呼ぶ。世代を進めて、今走っているループ(どの待機
+// フェーズにいても)を次のチェック地点で終わらせる。navigator.credentials.get()の
+// 待機中であれば、AbortControllerも直接中断する。
 function stopPasskeyConditionalLogin() {
+  passkeyConditionalGeneration += 1;
   if (passkeyConditionalAbortController) {
-    passkeyConditionalStopRequested = true;
     passkeyConditionalAbortController.abort();
     passkeyConditionalAbortController = null;
   }
@@ -4593,29 +4659,32 @@ function stopPasskeyConditionalLogin() {
 // 間隔を空ける。
 //
 // 抜けるのは、ログイン成功(ページ遷移するため実質終了)・パスワード送信による
-// 中断(stopPasskeyConditionalLogin())・契約が確認できない・上記の「空回り防止」の
-// いずれかに該当したときだけ。
-async function runPasskeyConditionalLoginLoop() {
+// 中断(stopPasskeyConditionalLogin()、myGenerationの不一致で検出)・契約が
+// 確認できない・上記の「空回り防止」のいずれかに該当したときだけ。
+async function runPasskeyConditionalLoginLoop(myGeneration) {
   const CHALLENGE_REFRESH_MS = 1000 * 60 * 4; // サーバー側のチャレンジTTL(5分)より前
   const RETRY_DELAY_MS = 1000 * 3; // 取り直しの最低間隔
 
   for (;;) {
+    if (myGeneration !== passkeyConditionalGeneration) return;
+
     let nonce;
     let decodedOptions;
     try {
       const optionsResponse = await fetch('/api/webauthn/login-options', { method: 'POST' });
+      if (myGeneration !== passkeyConditionalGeneration) return; // fetch待ちの間に停止された
       if (!optionsResponse.ok) return; // 429等。空回りを避けて止める(パスワードは引き続き使える)
       const data = await optionsResponse.json();
+      if (myGeneration !== passkeyConditionalGeneration) return;
       nonce = data.nonce;
       decodedOptions = decodeRequestOptions(data.options);
     } catch (err) {
       return;
     }
 
-    passkeyConditionalAbortController = new AbortController();
-    const refreshTimer = setTimeout(() => {
-      if (passkeyConditionalAbortController) passkeyConditionalAbortController.abort();
-    }, CHALLENGE_REFRESH_MS);
+    const abortController = new AbortController();
+    passkeyConditionalAbortController = abortController;
+    const refreshTimer = setTimeout(() => abortController.abort(), CHALLENGE_REFRESH_MS);
 
     let credential;
     try {
@@ -4623,24 +4692,26 @@ async function runPasskeyConditionalLoginLoop() {
         credential = await navigator.credentials.get({
           publicKey: decodedOptions,
           mediation: 'conditional',
-          signal: passkeyConditionalAbortController.signal,
+          signal: abortController.signal,
         });
       } finally {
         clearTimeout(refreshTimer);
+        if (passkeyConditionalAbortController === abortController) passkeyConditionalAbortController = null;
       }
     } catch (err) {
+      // 世代が変わっていれば、abortの種類(タイマーか停止か)に関わらず中断で確定。
+      if (myGeneration !== passkeyConditionalGeneration) return;
       if (err && err.name === 'AbortError') {
-        if (passkeyConditionalStopRequested) {
-          passkeyConditionalStopRequested = false;
-          return; // パスワード送信による中断
-        }
-        // チャレンジの期限前リフレッシュによる自前のabort()。取り直す。
+        // 世代が変わっていない=停止ではなく、チャレンジの期限前リフレッシュによる
+        // 自前のabort()。取り直す。
         await sleep(RETRY_DELAY_MS);
+        if (myGeneration !== passkeyConditionalGeneration) return; // sleep中の停止
         continue;
       }
       // AbortError以外ですぐ失敗を返した場合は空回りを避けるため止める。
       return;
     }
+    if (myGeneration !== passkeyConditionalGeneration) return;
     if (!credential) return;
 
     try {
@@ -4649,10 +4720,12 @@ async function runPasskeyConditionalLoginLoop() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ response: encodeAuthenticationCredential(credential), nonce }),
       });
+      if (myGeneration !== passkeyConditionalGeneration) return;
 
       if (verifyResponse.status === 429) return; // 空回りを避けるため止める
 
       const data = await verifyResponse.json();
+      if (myGeneration !== passkeyConditionalGeneration) return;
 
       if (!verifyResponse.ok) {
         if (data.code === 'SUBSCRIPTION_INACTIVE') {
@@ -4664,6 +4737,7 @@ async function runPasskeyConditionalLoginLoop() {
         // 理由は区別しない)。黙って取り直さず、1回だけ案内してから待機に戻る。
         showError(document.getElementById('login-error'), '顔・指紋でログインできませんでした。パスワードでログインしてください');
         await sleep(RETRY_DELAY_MS);
+        if (myGeneration !== passkeyConditionalGeneration) return;
         continue;
       }
 
@@ -4717,9 +4791,9 @@ async function dismissPasskeyPrompt() {
   }
 }
 
-// 「設定する」。設定画面のaddSettingsPasskey()と同じ登録処理を行い、
-// 成功したときだけバナーを閉じる(端末名はここでは聞かない。設定画面から
-// 追加した場合とは異なり、バナーからの登録はデフォルトの名前になる)。
+// 「設定する」。設定画面のaddSettingsPasskey()と同じ登録処理を行い、成功したときだけ
+// バナーを閉じる。端末名はここでも聞かず、detectDeviceLabel()で同じ名前を自動で付ける
+// (設定画面から登録した場合と同じ動きにする)。
 async function acceptPasskeyPrompt() {
   try {
     const optionsResponse = await authFetch('/api/webauthn/register-options', { method: 'POST' });
@@ -4735,7 +4809,7 @@ async function acceptPasskeyPrompt() {
     const verifyResponse = await authFetch('/api/webauthn/register-verify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ response: encodeRegistrationCredential(credential) }),
+      body: JSON.stringify({ response: encodeRegistrationCredential(credential), deviceLabel: detectDeviceLabel(navigator.userAgent) }),
     });
     if (!verifyResponse.ok) return;
 

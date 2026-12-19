@@ -17,8 +17,9 @@ import {
   consumeRegistrationChallenge,
   saveAuthenticationChallenge,
   consumeAuthenticationChallenge,
+  getOrCreateWebauthnUserId,
 } from '../../lib/passkeyStore.js';
-import { __resetFakeRedis } from '../support/fakes/redis.mjs';
+import { __resetFakeRedis, redis, redisKey } from '../support/fakes/redis.mjs';
 
 const EMAIL = 'passkey-tester@example.com';
 const CREDENTIAL_ID = 'cred-abc123';
@@ -158,4 +159,40 @@ test('ログインチャレンジ: 異なる呼び出しはそれぞれ別のnon
   assert.notEqual(nonce1, nonce2);
   assert.equal(await consumeAuthenticationChallenge(nonce1), 'challenge-1');
   assert.equal(await consumeAuthenticationChallenge(nonce2), 'challenge-2');
+});
+
+// 工程4: WebAuthnのuser.idをアカウントごとに固定する。省略すると
+// @simplewebauthn/serverが呼び出しのたびにランダム生成してしまい、プラットフォーム
+// 認証器から見て再登録のたびに「別アカウント」扱いになる不具合の逆輸入
+// (KYノート側(ky-form)のPreview確認で見つかった)。
+
+test('getOrCreateWebauthnUserId(): 初回はランダムな値を生成して保存し、以後は同じ値を返す', async () => {
+  const first = await getOrCreateWebauthnUserId(EMAIL);
+  assert.equal(typeof first, 'string');
+  assert.ok(first.length > 0);
+
+  const second = await getOrCreateWebauthnUserId(EMAIL);
+  assert.equal(second, first);
+});
+
+test('getOrCreateWebauthnUserId(): アカウントが違えば別の値になる', async () => {
+  const mine = await getOrCreateWebauthnUserId(EMAIL);
+  const other = await getOrCreateWebauthnUserId('other-webauthn-user-id@example.com');
+
+  assert.notEqual(mine, other);
+});
+
+test('getOrCreateWebauthnUserId(): 保存先はwebauthnUserId:{email}で、他のキーとは独立している', async () => {
+  const value = await getOrCreateWebauthnUserId(EMAIL);
+
+  assert.equal(await redis.get(redisKey('webauthnUserId', EMAIL)), value);
+});
+
+test('getOrCreateWebauthnUserId(): 既に値がある場合はRedisへの書き込み(SET)を行わない', async () => {
+  const value = await getOrCreateWebauthnUserId(EMAIL);
+
+  // 2回目の呼び出しでSET NXが発火しないこと(= 既存値を上書きしようとしないこと)を、
+  // 先に保存した値が変わっていないことで確認する。
+  await getOrCreateWebauthnUserId(EMAIL);
+  assert.equal(await redis.get(redisKey('webauthnUserId', EMAIL)), value);
 });
