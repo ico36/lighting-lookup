@@ -110,6 +110,9 @@ async function del(...keys) {
     if (lists.delete(key)) count++;
     if (zsets.delete(key)) count++;
     if (sets.delete(key)) count++;
+    // 本物のRedis/UpstashのDELは型を問わず削除できる(lib/passkeyStore.jsの
+    // passkeys:{email}はHash)。他の型と同様にここも対象に含める。
+    if (hashes.delete(key)) count++;
     ttls.delete(key);
   }
   return count;
