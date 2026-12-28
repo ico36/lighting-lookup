@@ -54,6 +54,8 @@ import {
   discoverAndScheduleOwnerDeletions,
   processDueOwnerDeletions,
   warnIfOwnerDeletionPreviewGraceEnabled,
+  discoverAndScheduleTrialDeletions,
+  processDueTrialDeletions,
 } from '../../lib/ownerDeletion';
 import { processPendingSignupCustomers } from '../../lib/signupCustomerCleanup';
 import { assignMemberNoIfMissing, getMemberNo } from '../../lib/memberNo';
@@ -259,6 +261,24 @@ export default async function handler(req, res) {
   } catch (err) {
     console.error('[cron/process-cases] owner-deletion failed', err);
     results.errors.push({ step: 'owner-deletion', message: err.message });
+  }
+
+  // --- 3b. 無料お試し専用の削除(契約に至らなかった人、工程10) ------------
+  // ステップ3(owner-deletion)とは別の予定(TRIAL_DELETION_SCHEDULE_KEY、
+  // 起点=trial:{email}.confirmedAt)を使う。lib/ownerDeletion.jsのコメント参照。
+  try {
+    const discovered = await discoverAndScheduleTrialDeletions();
+    const processed = await processDueTrialDeletions({ now });
+    results.trialDeletion = {
+      scheduled: discovered.scheduled,
+      canceled: [...discovered.canceled, ...processed.canceled],
+      deleted: processed.deleted,
+      dryRunTargets: processed.dryRunTargets,
+      errors: [...discovered.errors, ...processed.errors],
+    };
+  } catch (err) {
+    console.error('[cron/process-cases] trial-deletion failed', err);
+    results.errors.push({ step: 'trial-deletion', message: err.message });
   }
 
   // --- 4. 未決済の申し込みで作られたStripe顧客の掃除 -------------------
