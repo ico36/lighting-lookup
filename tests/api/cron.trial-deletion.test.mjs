@@ -250,17 +250,42 @@ test('Pass3b(お試し): 削除直前の契約確認が失敗したら予定を�
 
 // --- 通常のowner-deletion経路でも、契約済み(converted)だったお試しのキーが消える ---
 
-test('executeOwnerDeletion(): convertedだったお試しユーザーが契約を解約し通常の6か月削除に至った場合、お試し関連キーも一緒に消える', async () => {
+test('executeOwnerDeletion(): お試し→契約→実際に解約した人の6か月後の削除で、お試し関連キーもすべて消える', async () => {
   process.env.OWNER_DELETION_DRY_RUN = 'false';
-  const email = 'trial-then-canceled-paid@example.com';
+  const email = 'trial.then.canceled.paid@gmail.com';
   await createPendingTrial(email);
   await confirmTrial(email);
   await markTrialConverted(email);
+  await reserveTrialSearch(email);
+  const canonicalKey = trialCanonicalKey(email);
+  await redis.set(canonicalKey, '1', { nx: true });
 
   await redis.set(redisKey('company', email), { name: 'X', logoUrl: '', updatedAt: Date.now() });
   await redis.set(redisKey('tos', email), { version: 'v1', acceptedAt: Date.now(), source: 'gate' });
   await redis.zadd(OWNER_DELETION_SCHEDULE_KEY, { score: Date.now() - 1000, member: email });
-  fakeStripe.__setHandler('customers.list', async () => ({ data: [] }));
+
+  // NO_CUSTOMERではなく、実際に照明サーチへ契約し、その後解約した状態を再現する
+  // (resolveOwnerDeletionRecheck()のPrice絞り込みが正しく効くことも合わせて確認)。
+  const customerId = `cus_${email}`;
+  const endedAtSec = Math.floor((Date.now() - OVERDUE_MS) / 1000);
+  fakeStripe.__setHandler('customers.list', async (params) => {
+    if (params.email !== email) return { data: [] };
+    return { data: [{ id: customerId }] };
+  });
+  fakeStripe.__setHandler('subscriptions.list', async (params) => {
+    if (params.customer !== customerId) return { data: [] };
+    return {
+      data: [{
+        id: `sub_${customerId}`,
+        customer: customerId,
+        status: 'canceled',
+        ended_at: endedAtSec,
+        canceled_at: endedAtSec,
+        created: endedAtSec,
+        items: { data: [{ id: `si_${customerId}`, price: fakeStripe.__getDefaultPrice('price_standard_test') }] },
+      }],
+    };
+  });
 
   const res = await callCron();
 
@@ -268,4 +293,7 @@ test('executeOwnerDeletion(): convertedだったお試しユーザーが契約�
   assert.equal(await getTrialRecord(email), null, '契約済みだったお試しの記録も通常の削除で一緒に消えること');
   const members = await redis.smembers(TRIAL_INDEX_KEY);
   assert.ok(!members.includes(email));
+  assert.equal(await redis.get(redisKey('trial', 'quota', 'search', email)), null, 'お試しの検索回数カウンタも消えること');
+  assert.equal(await redis.get(canonicalKey), null, 'Gmail「+」対策の正規化キーも消えること');
+  assert.equal(await redis.get(redisKey('company', email)), null);
 });
