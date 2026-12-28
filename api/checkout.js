@@ -119,8 +119,20 @@ export default async function handler(req, res) {
 // メールアドレスからStripe顧客IDを解決するため、リクエストボディのemailは信用しない
 // (他人のメールアドレスを渡して他社の契約を解約できてしまうことを防ぐ)。
 async function handleCreatePortalSession(req, res) {
-  const email = await requireAuth(req, res);
-  if (!email) return; // requireAuth内で既に401/500レスポンス済み
+  // 無料お試し(limits.plan === 'trial')を解約ページから弾くため、
+  // limitsが必要なrequireAuthWithPlan()を使う(従来のrequireAuth()から変更)。
+  const auth = await requireAuthWithPlan(req, res);
+  if (!auth) return; // requireAuthWithPlan内で既に401/500レスポンス済み
+  const { email, limits } = auth;
+
+  // getStripeCustomerIdByEmail()は照明サーチのPriceへの絞り込みを行わない
+  // (メールアドレスだけでStripe顧客を解決する)ため、KYノートだけの契約者が
+  // お試しを使っている場合でもKYノートのStripe顧客が見つかってしまう。
+  // お試し中は照明サーチの契約が無い(解約するものが無い)ため、Stripeへ
+  // 問い合わせる前にここで弾く(決定事項)。
+  if (limits.plan === 'trial') {
+    return res.status(404).json({ error: '契約情報が見つかりませんでした' });
+  }
 
   try {
     const customerId = await getStripeCustomerIdByEmail(email);

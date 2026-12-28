@@ -36,12 +36,14 @@ import { hashPassword, isValidPassword, PASSWORD_MIN_LENGTH } from '../lib/passw
 import { setPasswordRecord } from '../lib/passwordStore';
 import { getClientIp } from '../lib/rateLimit';
 import {
+  TRIAL_PLAN_LIMITS,
   TRIAL_DEVICE_COOKIE_NAME,
   TRIAL_DEVICE_TTL_SECONDS,
   confirmTrial,
   generateTrialDeviceToken,
   isTrialDeviceUsed,
   markTrialDeviceUsed,
+  isConfirmedTrialUser,
   reserveTrialCanonicalEmail,
   releaseTrialCanonicalEmail,
   reserveTrialConfirmIp,
@@ -270,32 +272,51 @@ async function handleConsume(req, res) {
   const hash = await hashPassword(password);
   await setPasswordRecord(email, hash);
 
-  // 契約の再確認。api/login.jsと同じ、getSubscriptionStateCached()による
-  // 再チェック。パスワードの保存自体は契約の有無に関わらず成立させる
-  // (ky-formのsignup.jsと同じ、契約が無くてもアカウント操作自体は完了させる方針)。
-  // 有効でない場合は、ログイン済み状態にはせず(トークンは発行しない)、
-  // 「設定は完了したが自動ログインはできない」ことをloggedIn: falseで伝える。
-  // フロントは通常のログイン画面に戻し、そこで契約状態に応じた案内を見せる。
-  const { active, limits, period, campaign } = await getSubscriptionStateCached(email);
-  if (!active) {
-    return res.status(200).json({ success: true, loggedIn: false });
+  // お試し登録済み(trial:{email}.status === 'confirmed')の人が「パスワードを
+  // 忘れた方」から再設定した場合(purposeは'reset'、ここには来ない'trial'とは別の
+  // 経路)。お試しはStripe顧客を持たないため、下のgetSubscriptionStateCached()では
+  // 必ずactive:falseになり、再設定したのにloggedIn:falseになってしまう
+  // (api/login.js・api/webauthn/login-verify.jsと同じ理由の修正)。
+  let limits;
+  let period;
+  let campaign;
+  let trial = false;
+  if (await isConfirmedTrialUser(email)) {
+    trial = true;
+    limits = TRIAL_PLAN_LIMITS;
+    period = null;
+    campaign = null;
+  } else {
+    // 契約の再確認。api/login.jsと同じ、getSubscriptionStateCached()による
+    // 再チェック。パスワードの保存自体は契約の有無に関わらず成立させる
+    // (ky-formのsignup.jsと同じ、契約が無くてもアカウント操作自体は完了させる方針)。
+    // 有効でない場合は、ログイン済み状態にはせず(トークンは発行しない)、
+    // 「設定は完了したが自動ログインはできない」ことをloggedIn: falseで伝える。
+    // フロントは通常のログイン画面に戻し、そこで契約状態に応じた案内を見せる。
+    const state = await getSubscriptionStateCached(email);
+    if (!state.active) {
+      return res.status(200).json({ success: true, loggedIn: false });
+    }
+    ({ limits, period, campaign } = state);
   }
 
-  const admin = isAdminEmail(email);
+  const admin = !trial && isAdminEmail(email);
 
   // Checkoutのconsent_collectionで既に同意済みなら、ログイン後の確認ゲートを
   // 二重に出さないようここで検出・記録しておく(api/login.jsと同じ処理・同じ条件)。
   // 新規契約者はウェルカムメールのリンクから直接ここに来て自動ログインするため、
   // 最初の入口がapi/login.jsではなくこちらになる。ここに無いと、Checkoutで
   // 同意済みの人に同意確認が再表示されてしまう。失敗してもログイン自体は継続する
-  // (detectAndRecordCheckoutConsent()内で吸収済み)。
-  if (!admin && !isTosConsentCurrent(await getTosConsent(email))) {
+  // (detectAndRecordCheckoutConsent()内で吸収済み)。お試しはStripe Checkoutを
+  // 経由しないため対象外(管理者と同じ理由)。
+  if (!admin && !trial && !isTosConsentCurrent(await getTosConsent(email))) {
     await detectAndRecordCheckoutConsent(email);
   }
 
   // 会員番号の採番フォールバック。api/login.jsと同じ保険(Webhookが届かなかった
-  // 場合用)。管理者はStripe顧客を持たないため対象外。失敗しても処理自体は継続する。
-  if (!admin) {
+  // 場合用)。管理者・お試しはどちらもStripe顧客を持たないため対象外。
+  // 失敗しても処理自体は継続する。
+  if (!admin && !trial) {
     try {
       if (!(await hasMemberNo(email))) {
         await assignMemberNoIfMissing(email);
@@ -306,8 +327,8 @@ async function handleConsume(req, res) {
   }
 
   const token2 = createSessionToken(email);
-  const quota = await readQuota({ email, limits, period, campaign });
-  return res.status(200).json({ success: true, loggedIn: true, admin, token: token2, quota });
+  const quota = trial ? await buildTrialQuotaResponse(email) : await readQuota({ email, limits, period, campaign });
+  return res.status(200).json({ success: true, loggedIn: true, admin, trial, token: token2, quota });
 }
 
 export default async function handler(req, res) {

@@ -21,6 +21,7 @@ import { hasMemberNo } from '../../lib/memberNo.js';
 import {
   getTrialRecord,
   createPendingTrial,
+  confirmTrial,
   TRIAL_INDEX_KEY,
   TRIAL_DEVICE_COOKIE_NAME,
   generateTrialDeviceToken,
@@ -345,4 +346,36 @@ test('trial確定: 同じトークンへの同時送信は1回だけ成立し、
   // IPの枠は「成立した1件」だけが消費され、負けた側の予約は戻っている。
   const ipKey = redisKey('ratelimit', 'trial-confirm', 'ip', ip);
   assert.equal(await fakeRedis.get(ipKey), 1, '成立したのは1件のみ、負けた側の分は戻っているはず');
+});
+
+// ===== 修正1: お試し登録済みの人が「パスワードを忘れた方」から再設定する =====
+// 登録(purpose:'trial') → 再設定要求(purpose:'reset', api/forgot-password.js相当) →
+// 再設定の確定(purpose:'reset'、このファイルのconsume、trial以外の経路) →
+// そのままログインできることを確認する。
+
+test('登録→パスワードの再設定→自動ログイン: お試し登録済みの人も再設定後にloggedIn:trueになる(修正1)', async () => {
+  noStripeCustomer();
+  // 1. 登録(purpose:'trial')でお試しを確定する。
+  const signupToken = await createPasswordResetToken(TRIAL_EMAIL, { purpose: 'trial' });
+  const signupRes = fakeRes();
+  await handler(postReq(signupToken, NEW_PASSWORD), signupRes);
+  assert.equal(signupRes.statusCode, 200);
+  assert.equal((await getTrialRecord(TRIAL_EMAIL)).status, 'confirmed', '前提: 登録が完了しているはず');
+
+  // 2. 「パスワードを忘れた方」に相当する再設定トークン(purpose:'reset')を発行する
+  // (api/forgot-password.jsはpassword:{email}の有無だけでpurposeを決めるため、
+  // ここでは直接発行して確認・確定の経路だけを検証する)。
+  const resetToken = await createPasswordResetToken(TRIAL_EMAIL, { purpose: 'reset' });
+  const resetRes = fakeRes();
+  await handler(postReq(resetToken, 'another-new-password-456'), resetRes);
+
+  assert.equal(resetRes.statusCode, 200);
+  assert.equal(resetRes.body.success, true);
+  assert.equal(resetRes.body.loggedIn, true, 'お試し登録済みの人も再設定後にそのままログインできるはず(修正前はloggedIn:falseだった)');
+  assert.equal(resetRes.body.trial, true);
+  assert.equal(resetRes.body.quota.plan, 'trial');
+  assert.equal(typeof resetRes.body.token, 'string');
+
+  const record = await getPasswordRecord(TRIAL_EMAIL);
+  assert.ok(await verifyPassword('another-new-password-456', record.hash), '再設定後のパスワードで照合できるはず');
 });

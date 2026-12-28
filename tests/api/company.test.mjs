@@ -75,6 +75,22 @@ test('管理者(limits.plan === "admin")は何もしない(customers.updateが�
   assert.deepEqual(fakeStripe.__getCallLog(), [], '管理者なのにStripeへ問い合わせている');
 });
 
+test('無料お試し(limits.plan === "trial")は何もしない(customers.updateが呼ばれない、Stripeへ一切問い合わせない)', async () => {
+  // KYノートだけの契約者がお試しを使っている状況(同じStripeアカウントに
+  // KYノートのCustomerがある)を想定しても、customerIdだけを見て更新しないよう
+  // limits.plan === 'trial'の時点でStripeへ一切問い合わせない(修正2)。
+  __setAuth({ limits: { plan: 'trial', searchLimit: 5, caseLimit: 5, retentionDays: 30 } });
+
+  const req = fakeReq(validCompanyBody(), { method: 'POST' });
+  const res = fakeRes();
+
+  await handler(req, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.company.name, '株式会社テスト工業', '自社情報(Redis)自体の保存は成立するはず');
+  assert.deepEqual(fakeStripe.__getCallLog(), [], 'お試し中はStripeへ一切問い合わせないはず(KYノートの顧客を誤って更新させないため)');
+});
+
 test('KYノートのみの契約(照明サーチのPriceを含まない) → customers.updateが呼ばれない', async () => {
   fakeStripe.__setHandler('subscriptions.list', async () => ({
     data: [

@@ -64,6 +64,12 @@ function defaultHandlers() {
       retrieve: async (id) => defaultScheduleRetrieve(id),
       release: async (id) => defaultScheduleRelease(id),
     },
+    billingPortal: {
+      sessions: {
+        // api/checkout.jsのhandleCreatePortalSession()専用。
+        create: async (params) => ({ url: `https://billing.test/session?params=${encodeURIComponent(JSON.stringify(params))}` }),
+      },
+    },
   };
 }
 
@@ -390,6 +396,11 @@ export default function Stripe() {
       update: (...args) => tracked('subscriptionSchedules.update', handlers.subscriptionSchedules.update, args),
       retrieve: (...args) => tracked('subscriptionSchedules.retrieve', handlers.subscriptionSchedules.retrieve, args),
       release: (...args) => tracked('subscriptionSchedules.release', handlers.subscriptionSchedules.release, args),
+    },
+    billingPortal: {
+      sessions: {
+        create: (...args) => tracked('billingPortal.sessions.create', handlers.billingPortal.sessions.create, args),
+      },
     },
     invoices: {
       createPreview: (...args) => tracked('invoices.createPreview', handlers.invoices.createPreview, args),

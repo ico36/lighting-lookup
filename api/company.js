@@ -124,10 +124,14 @@ export default async function handler(req, res) {
     // 自体・レスポンスには影響させない(api/login.jsの会員番号採番と同じ形。
     // :264-272参照)。
     //
-    // 管理者(limits.plan === 'admin')はStripe顧客を持たないため、不要な
-    // Stripe往復を避けるために先に弾く(login.jsが管理者をhasMemberNo()より前で
-    // 弾いているのと同じ考え方)。
-    if (limits.plan !== 'admin') {
+    // 管理者(limits.plan === 'admin')・無料お試し(limits.plan === 'trial')は
+    // どちらもStripe往復を避けるために先に弾く(login.jsが管理者をhasMemberNo()より
+    // 前で弾いているのと同じ考え方)。お試しは照明サーチの契約(subscription)が
+    // 無いためgetActiveSubscriptionWithItem()の結果的には何もしないが、
+    // KYノートだけの契約者(同じStripeアカウントに別製品のCustomerがある)の場合、
+    // customerIdだけは見つかってしまう。明示的にここで弾いておくことで、
+    // 将来の実装変更でcustomerIdだけを見て更新してしまう事故を防ぐ(決定事項)。
+    if (limits.plan !== 'admin' && limits.plan !== 'trial') {
       try {
         const { customerId, subscription } = await getActiveSubscriptionWithItem(email);
         // subscriptionがnull(KYノートのみの契約・解約済み等)、または
