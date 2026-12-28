@@ -28,18 +28,22 @@ afterEach(() => {
   globalThis.fetch = REAL_FETCH;
 });
 
-test('purpose:trialは専用の件名・本文(48時間・無料お試し文言)で送る', async () => {
+test('purpose:trialは専用の件名・本文(48時間・箇条書き・無料お試し文言)で送る', async () => {
   await sendPasswordResetEmail({ to: 'trial@example.com', rawToken: 'raw-token-abc', purpose: 'trial' });
 
   assert.equal(fetchCalls.length, 1);
   const body = JSON.parse(fetchCalls[0].options.body);
-  assert.equal(body.subject, '【照明サーチ】無料お試しのパスワード設定のご案内');
-  assert.match(body.text, /無料お試しへのご登録、ありがとうございます/);
-  assert.match(body.text, /無料お試し\(型番検索5回まで\)を始められます/);
-  assert.match(body.text, /有効期限は発行から48時間です/);
+  assert.equal(body.subject, '【照明サーチ】無料お試しの登録を完了してください');
+  assert.match(body.text, /無料お試しにお申し込みいただき、ありがとうございます/);
+  assert.match(body.text, /パスワードを設定すると登録が完了し、そのままお使いいただけます/);
+  assert.match(body.text, /検索を5回まで無料でお試しいただけます/);
+  assert.match(body.text, /クレジットカードの登録は不要です。自動で有料プランに切り替わることはありません/);
+  assert.match(body.text, /送信から48時間です/);
   // 期限切れ時の案内は「パスワードを忘れた方」ではなく「無料で試す」に戻す
-  assert.match(body.text, /「無料で試す」から再度お手続きください/);
+  assert.match(body.text, /「無料で試す」からもう一度お手続きください/);
   assert.doesNotMatch(body.text, /パスワードを忘れた方/);
+  assert.match(body.text, /何もせずに破棄してください。登録は完了しません/);
+  assert.match(body.text, /エムエーシステム株式会社　照明サーチ/, '署名は既存のものをそのまま使う');
   assert.match(body.text, new RegExp(buildPasswordResetUrl('raw-token-abc').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 });
 

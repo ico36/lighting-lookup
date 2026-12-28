@@ -4,23 +4,29 @@
 //
 // 【画面への応答は常に同じ】api/forgot-password.jsと同じ、アカウント(契約・お試し
 // の有無)が応答から推測できないようにするための設計。メールアドレスの状態に
-// 応じて送る内容だけを次の4種類に分ける(決定事項):
-//   ① 対象の人                              → お試し用リンク(パスワード設定)
-//   ② お試し登録済み(confirmed/converted)     → ログインのご案内
-//   ③ 契約中(有効/支払い遅延中)                → ログインのご案内(②と同じ内容)
-//   ④ 過去に契約したことがある・Gmailの「+」     → 対象外のご案内
-//     違いで既に別のお試しを利用済み
+// 応じて送る内容だけを次の優先順で分ける(決定事項。先に当てはまったものを採用):
+//   1) trial:{email}がconfirmed                      → ②ログインのご案内
+//   2) Stripeで照明サーチの有効な契約がある(支払い遅延中含む) → ③ログインのご案内
+//      (trialがconvertedでも、Gmailの「+」違いの利用記録があっても、こちらを優先する。
+//      お試し後に契約して現在も契約中の人を、誤って④対象外にしないため)
+//   3) 照明サーチの契約履歴がある、またはtrialがconverted   → ④対象外のご案内
+//      (お試し後に契約し、その後解約した人がここに入る。現在契約が無い以上、
+//      新しいお試しの対象にはしない)
+//   4) Gmailの「+」違いで既に別のお試しを利用済み             → ④対象外のご案内
+//   5) それ以外                                         → ①お試し用リンク
+// ②③は同じ内容のメール(sendTrialLoginGuidanceEmail)、③④も同じ内容のメール
+// (sendTrialIneligibleEmail)を送る。
 //
 // 【KYノートだけの契約者は①】lib/subscription.jsのgetActiveSubscriptionWithItem()が
 // 照明サーチのPrice IDのみに絞り込み済みのため、KYノートのみの契約者は
 // historyCount:0・subscription:nullとなり、他の照明サーチ契約者と区別なく①に
 // 入る(追加のフィルタ処理は不要)。
 //
-// 【Stripeで確認できないとき】④の判定(過去に契約したことがあるか)にはStripeへの
-// 問い合わせが必要。問い合わせ自体が失敗した場合は、応答を他と同じにはせず、
-// メールを送らずに「時間をおいて再度お試しください」とその場で案内する
-// (決定事項。これは特定のアカウントの契約有無を推測されるものではなく、
-// システム側の一時的な不調を伝えるものであるため)。
+// 【Stripeで確認できないとき】上の2)・3)の判定にはStripeへの問い合わせが必要。
+// 問い合わせ自体が失敗した場合は、応答を他と同じにはせず、メールを送らずに
+// 「時間をおいて再度お試しください」とその場で案内する(決定事項。これは特定の
+// アカウントの契約有無を推測されるものではなく、システム側の一時的な不調を
+// 伝えるものであるため)。
 //
 // 【送信制限】同じメールアドレスは1時間に3通、同じIPは1時間に10回まで
 // (api/forgot-password.jsと同じcheckRateLimit()を使う)。
@@ -114,24 +120,9 @@ export default async function handler(req, res) {
 
     const existing = await getTrialRecord(normalizedEmail);
 
-    if (existing?.status === 'confirmed' || existing?.status === 'converted') {
-      // ②お試し登録済み(決定事項11: 再度の申し込みにはログイン方法を案内する)
+    if (existing?.status === 'confirmed') {
+      // 1) ②お試し登録済み
       await sendTrialLoginGuidanceEmail(normalizedEmail);
-      return res.status(200).json(ACCEPTED_RESPONSE);
-    }
-
-    if (existing?.status === 'pending') {
-      // ①対象者の確認メール再送要求。改めてStripeへは問い合わせない
-      // (最初の要求時点で既に対象と判定済みのため。もし以後に契約していた
-      // 場合でも、trial:{email}.statusがpendingのままではお試し確定
-      // (decision 1)に進まず、通常のログイン経路に委ねられる)。
-      await sendTrialSignupLink(normalizedEmail);
-      return res.status(200).json(ACCEPTED_RESPONSE);
-    }
-
-    if (await isTrialCanonicalEmailUsed(normalizedEmail)) {
-      // ④Gmailの「+」違いで既に別のお試しを利用済み
-      await sendTrialIneligibleEmail(normalizedEmail);
       return res.status(200).json(ACCEPTED_RESPONSE);
     }
 
@@ -149,13 +140,19 @@ export default async function handler(req, res) {
     const { subscription, pastDueSubscription, historyCount } = subscriptionState;
 
     if (subscription || pastDueSubscription) {
-      // ③契約中(有効、または支払い遅延中でも契約自体は継続中)
+      // 2) ③契約中(有効、または支払い遅延中でも契約自体は継続中)。
+      // trial:{email}がconverted・Gmailの「+」利用記録の有無に関わらずこちらを優先する。
       await sendTrialLoginGuidanceEmail(normalizedEmail);
-    } else if (historyCount > 0) {
-      // ④過去に照明サーチを契約したことがある(現在は契約なし)
+    } else if (historyCount > 0 || existing?.status === 'converted') {
+      // 3) ④過去に照明サーチを契約したことがある、またはお試し後に契約して
+      // その後解約した(現在は契約が無い)人。
+      await sendTrialIneligibleEmail(normalizedEmail);
+    } else if (await isTrialCanonicalEmailUsed(normalizedEmail)) {
+      // 4) ④Gmailの「+」違いで既に別のお試しを利用済み
       await sendTrialIneligibleEmail(normalizedEmail);
     } else {
-      // ①対象者(KYノートのみの契約者を含む、照明サーチの契約履歴が一度も無い)
+      // 5) ①対象者(KYノートのみの契約者・pendingのまま再送要求した人を含む、
+      // 照明サーチの契約履歴が一度も無く、お試しも初めてか未完了のまま)。
       await sendTrialSignupLink(normalizedEmail);
     }
   } catch (err) {

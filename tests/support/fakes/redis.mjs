@@ -103,9 +103,17 @@ async function decr(key) {
 }
 
 // real Redis と同様、存在しないキーへのEXPIREは何もしない(0を返す)。
+// hashes/setsも対象に含める(lib/trialStats.jsのtrial:counted:{email}はHashのため)。
 async function expire(key, seconds) {
-  if (!strings.has(key) && !lists.has(key) && !zsets.has(key)) return 0;
+  if (!strings.has(key) && !lists.has(key) && !zsets.has(key) && !hashes.has(key) && !sets.has(key)) return 0;
   ttls.set(key, Date.now() + seconds * 1000);
+  return 1;
+}
+
+// real Redis の PERSIST と同様、TTLを外す。TTLが無かった場合は0を返す。
+async function persist(key) {
+  if (!ttls.has(key)) return 0;
+  ttls.delete(key);
   return 1;
 }
 
@@ -306,7 +314,7 @@ function pipeline() {
 }
 
 export const redis = {
-  get, getdel, set, incr, decr, expire, del, rpush, lrange, zadd, zrem, zcard, zrange, scan, pipeline, mget,
+  get, getdel, set, incr, decr, expire, persist, del, rpush, lrange, zadd, zrem, zcard, zrange, scan, pipeline, mget,
   sadd, srem, smembers, scard, hset, hget, hgetall, hdel, hsetnx,
 };
 

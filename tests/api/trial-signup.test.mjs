@@ -161,7 +161,7 @@ test('①対象者: 初回はpending記録を作り、purpose:trialのリンク�
   assert.equal(res.statusCode, 200);
   assert.equal(fetchCalls.length, 1);
   const body = lastMailBody();
-  assert.equal(body.subject, '【照明サーチ】無料お試しのパスワード設定のご案内');
+  assert.equal(body.subject, '【照明サーチ】無料お試しの登録を完了してください');
   const match = body.text.match(/reset_token=([a-f0-9]+)/);
   assert.ok(match, 'リンクにreset_tokenが含まれるはず');
 
@@ -183,7 +183,7 @@ test('①対象者(KYノートのみの契約者): 照明サーチの契約履�
   assert.equal(res.statusCode, 200);
   assert.equal(fetchCalls.length, 1);
   const body = lastMailBody();
-  assert.equal(body.subject, '【照明サーチ】無料お試しのパスワード設定のご案内', 'KYノートのみの契約者は①(対象者)として扱われるはず');
+  assert.equal(body.subject, '【照明サーチ】無料お試しの登録を完了してください', 'KYノートのみの契約者は①(対象者)として扱われるはず');
 });
 
 test('①対象者: 再送要求でも同じお試し記録のcreatedAtは変わらず、集計は二重に数えない', async () => {
@@ -217,18 +217,6 @@ test('②お試し登録済み(confirmed): ログインのご案内を送り、S
   assert.deepEqual(fakeStripe.__getCallLog(), [], 'Stripeに問い合わせる必要は無いはず');
 });
 
-test('②お試し登録済み(converted、お試し後に契約済み): ログインのご案内を送る', async () => {
-  await confirmTrial(EMAIL);
-  const { markTrialConverted } = await import('../../lib/trial.js');
-  await markTrialConverted(EMAIL);
-
-  const res = fakeRes();
-  await handler(req({ email: EMAIL }), res);
-
-  assert.equal(res.statusCode, 200);
-  assert.equal(lastMailBody().subject, '【照明サーチ】ログインのご案内');
-});
-
 // --- ③契約中 ---
 
 test('③契約中(有効): ログインのご案内を送る', async () => {
@@ -251,6 +239,19 @@ test('③契約中(支払い遅延中): ログインのご案内を送る', asyn
   assert.equal(lastMailBody().subject, '【照明サーチ】ログインのご案内');
 });
 
+test('③契約中(お試し後に契約し、現在も契約中): confirmed/convertedより契約の有無を優先してログインのご案内を送る', async () => {
+  await confirmTrial(EMAIL);
+  const { markTrialConverted } = await import('../../lib/trial.js');
+  await markTrialConverted(EMAIL);
+  wireCustomer(EMAIL, { status: 'active' });
+
+  const res = fakeRes();
+  await handler(req({ email: EMAIL }), res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(lastMailBody().subject, '【照明サーチ】ログインのご案内');
+});
+
 // --- ④対象外 ---
 
 test('④対象外(過去に契約したことがある): 対象外のご案内を送る', async () => {
@@ -265,7 +266,20 @@ test('④対象外(過去に契約したことがある): 対象外のご案内�
   assert.equal(await getTrialRecord(EMAIL), null, 'pending記録は作られないはず');
 });
 
-test('④対象外(Gmailの「+」違いで既に別のお試しを利用済み): Stripeに問い合わせずに対象外のご案内を送る', async () => {
+test('④対象外(お試し後に契約し、その後解約した): 現在契約が無いので対象外のご案内を送る', async () => {
+  await confirmTrial(EMAIL);
+  const { markTrialConverted } = await import('../../lib/trial.js');
+  await markTrialConverted(EMAIL);
+  wireCustomer(EMAIL, { status: 'canceled' }); // 契約したが、今は解約済み(現在の有効契約なし)
+
+  const res = fakeRes();
+  await handler(req({ email: EMAIL }), res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(lastMailBody().subject, '【照明サーチ】無料お試しについて');
+});
+
+test('④対象外(Gmailの「+」違いで既に別のお試しを利用済み): Stripeで契約が見つからないことを確認したうえで対象外のご案内を送る', async () => {
   const usedEmail = 'foo+used@gmail.com';
   const newRequestEmail = 'foo+new@gmail.com';
   await redis.set(trialCanonicalKey(usedEmail), '1');
@@ -275,7 +289,10 @@ test('④対象外(Gmailの「+」違いで既に別のお試しを利用済み)
 
   assert.equal(res.statusCode, 200);
   assert.equal(lastMailBody().subject, '【照明サーチ】無料お試しについて');
-  assert.deepEqual(fakeStripe.__getCallLog(), [], 'Gmailの「+」判定はStripeへ問い合わせる前に完結するはず');
+  // 修正1(判定順序): Stripeの契約確認(2・3)はGmailの「+」判定(4)より先に行う。
+  // ここではStripeに契約が見つからない(=真の新規)ことを確認したうえで、
+  // 「+」違いの利用記録により④に分類されたことを検証する。
+  assert.ok(fakeStripe.__getCallLog().length > 0, 'Stripeへの問い合わせは行われているはず');
 });
 
 // --- Stripeで確認できないとき ---

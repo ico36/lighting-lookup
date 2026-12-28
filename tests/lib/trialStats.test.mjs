@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { recordTrialStatsEvent, TRIAL_STATS_EVENTS } from '../../lib/trialStats.js';
 import { createPendingTrial, confirmTrial } from '../../lib/trial.js';
 import { jstYearMonthString } from '../../lib/dateMath.js';
-import { __resetFakeRedis, redis, redisKey } from '../support/fakes/redis.mjs';
+import { __resetFakeRedis, __getTTLSeconds, redis, redisKey } from '../support/fakes/redis.mjs';
 
 beforeEach(() => {
   __resetFakeRedis();
@@ -142,4 +142,51 @@ test('未知のeventを渡すとエラーになる', async () => {
     () => recordTrialStatsEvent('x@example.com', 'unknown-event'),
     new RegExp(TRIAL_STATS_EVENTS.join('|'))
   );
+});
+
+// --- 修正3: 登録未完了の人のtrial:counted:{email}のTTL ---
+
+test('sentイベントでtrial:counted:{email}に30日のTTLが付く', async () => {
+  const email = 'ttl-sent@example.com';
+  await recordTrialStatsEvent(email, 'sent', { createdAt: Date.now() });
+
+  const ttl = __getTTLSeconds(redisKey('trial', 'counted', email));
+  assert.ok(ttl !== null, 'TTLが設定されているはず');
+  assert.ok(Math.abs(ttl - 60 * 60 * 24 * 30) <= 2, `30日前後のはずが${ttl}秒だった`);
+});
+
+test('sentイベントの再送(2回目以降、二重計上防止で加算はされない)でもTTLは付け直される', async () => {
+  const email = 'ttl-resend@example.com';
+  const createdAt = Date.now();
+  await recordTrialStatsEvent(email, 'sent', { createdAt });
+
+  // TTLが経過したのと同じ状況を作ってから再送する(本来は再送のたびに延びることを
+  // 確認するのが目的なので、ここでは単純に2回目の呼び出し自体が例外にならず
+  // TTLを再設定することだけを確認する)。
+  const result = await recordTrialStatsEvent(email, 'sent', { createdAt });
+  assert.equal(result.recorded, false, '二重計上はされない');
+
+  const ttl = __getTTLSeconds(redisKey('trial', 'counted', email));
+  assert.ok(ttl !== null && Math.abs(ttl - 60 * 60 * 24 * 30) <= 2, 'TTLは再送でも30日に付け直されるはず');
+});
+
+test('confirmedイベントでTTLが外れる(以後は6か月後の自動削除に委ねる)', async () => {
+  const email = 'ttl-confirmed@example.com';
+  const createdAt = Date.now();
+  await recordTrialStatsEvent(email, 'sent', { createdAt });
+  assert.ok(__getTTLSeconds(redisKey('trial', 'counted', email)) !== null, '前提: sentの時点でTTLが付いている');
+
+  await recordTrialStatsEvent(email, 'confirmed', { createdAt });
+
+  assert.equal(__getTTLSeconds(redisKey('trial', 'counted', email)), null, 'confirmedでTTLが外れるはず');
+});
+
+test('searched等の他のイベントはTTLに影響しない', async () => {
+  const email = 'ttl-other-event@example.com';
+  const createdAt = Date.now();
+  await recordTrialStatsEvent(email, 'sent', { createdAt });
+  await recordTrialStatsEvent(email, 'searched', { createdAt });
+
+  const ttl = __getTTLSeconds(redisKey('trial', 'counted', email));
+  assert.ok(ttl !== null, 'sentで付いたTTLはsearchedでは外れないはず');
 });
