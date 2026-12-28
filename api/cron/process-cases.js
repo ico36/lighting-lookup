@@ -60,6 +60,8 @@ import { assignMemberNoIfMissing, getMemberNo } from '../../lib/memberNo';
 import { maybeSendWelcomeEmail, welcomeEmailSentKey } from '../../lib/welcomeEmail';
 import { CONTRACT_STATUS_ACTIVE_KEY, reconcileActiveSet } from '../../lib/contractStats';
 import { runWeeklyStatsEmail } from '../../lib/statsWeeklyEmail';
+import { TRIAL_INDEX_KEY } from '../../lib/trial';
+import { convertTrialIfEligible } from '../../lib/trialStats';
 
 export default async function handler(req, res) {
   // CRON_SECRET が未設定/空文字だと、比較対象の期待値が文字列
@@ -415,6 +417,32 @@ export default async function handler(req, res) {
     } catch (err) {
       console.error('[cron/process-cases] 経営統計の「現在有効」SETの保険に失敗しました:', err);
       results.errors.push({ step: 'contract-status-reconcile', message: err.message });
+    }
+
+    // --- 6b. 無料お試しから契約への切り替えの保険(工程9、決定事項5・6) ---
+    // Webhook・申し込み完了の戻り先(api/trial-convert.js)が取りこぼした場合の
+    // 保険。trial:indexに登録されている(確認メール送信済み以降の)メールアドレスを
+    // 1人ずつStripeに問い合わせるのではなく、このcronが既に取得済みのcandidates
+    // (seenEmails、照明サーチの有効な契約者)と照合するだけにする(追加のStripe
+    // 往復は発生しない)。convertTrialIfEligible()はべき等なので、Webhook・
+    // 戻り先と重複して呼んでもtrial:{email}の状態・集計は1回しか変化しない。
+    results.trialConvert = { checked: 0, converted: 0, errors: [] };
+    try {
+      const trialEmails = await redis.smembers(TRIAL_INDEX_KEY);
+      for (const email of trialEmails) {
+        if (!seenEmails.has(email)) continue;
+        results.trialConvert.checked++;
+        try {
+          const record = await convertTrialIfEligible(email);
+          if (record) results.trialConvert.converted++;
+        } catch (err) {
+          console.error(`[cron/process-cases] ${email} のお試しから契約への切り替えに失敗しました:`, err);
+          results.trialConvert.errors.push({ email, step: 'trial-convert', message: err.message });
+        }
+      }
+    } catch (err) {
+      console.error('[cron/process-cases] trial:indexの取得に失敗しました:', err);
+      results.trialConvert.errors.push({ step: 'trial-convert-list', message: err.message });
     }
   } catch (err) {
     console.error('[cron/process-cases] 会員番号採番(保険)のサブスク一覧取得に失敗しました:', err);

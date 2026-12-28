@@ -24,6 +24,7 @@ import { welcomeEmailSentKey } from '../../lib/welcomeEmail.js';
 import { getSubscriptionStateCached } from '../../lib/subscription.js';
 import * as fakeStripe from '../support/fakes/stripe.mjs';
 import { __resetFakeRedis, redis, redisKey } from '../support/fakes/redis.mjs';
+import { createPendingTrial, confirmTrial, getTrialRecord } from '../../lib/trial.js';
 
 const REAL_FETCH = globalThis.fetch;
 
@@ -307,4 +308,68 @@ test('customer.subscription.deleted: 事前にキャッシュされていた有�
 
   const after = await getSubscriptionStateCached(email);
   assert.equal(after.active, false, '解約直後はキャッシュを介さず最新の状態(active=false)を返すべき');
+});
+
+// --- 無料お試しから契約への切り替え(工程9) ---
+
+test('customer.subscription.created: お試し確定者が照明サーチの有効な契約者になったらconvertedにする', async () => {
+  const email = 'webhook-trial-convert@example.com';
+  await createPendingTrial(email);
+  await confirmTrial(email);
+
+  const customerId = wireCustomer(email);
+  fakeStripe.__seedCustomer(customerId, { email });
+
+  await handleSubscriptionEvent(subscriptionCreatedEvent(customerId));
+
+  const trial = await getTrialRecord(email);
+  assert.equal(trial.status, 'converted');
+});
+
+test('customer.subscription.created: KYノートのみの契約(照明サーチのPriceを含まない)ではconvertedにしない', async () => {
+  const email = 'webhook-trial-ky-only@example.com';
+  await createPendingTrial(email);
+  await confirmTrial(email);
+
+  const customerId = wireCustomer(email, { priceId: 'price_ky_note_test' });
+  fakeStripe.__seedCustomer(customerId, { email });
+
+  await handleSubscriptionEvent(subscriptionCreatedEvent(customerId));
+
+  const trial = await getTrialRecord(email);
+  assert.equal(trial.status, 'confirmed', 'KYノートの契約ではお試しが確定したままのはず');
+});
+
+test('customer.subscription.created: pendingのまま(未確定)のトライアルはconvertedにしない', async () => {
+  const email = 'webhook-trial-pending@example.com';
+  await createPendingTrial(email);
+  // confirmTrial()を呼んでいないのでstatusはpendingのまま。
+
+  const customerId = wireCustomer(email);
+  fakeStripe.__seedCustomer(customerId, { email });
+
+  await handleSubscriptionEvent(subscriptionCreatedEvent(customerId));
+
+  const trial = await getTrialRecord(email);
+  assert.equal(trial.status, 'pending', '決定事項1: pendingのままでは確定しない');
+});
+
+test('customer.subscription.created: 2回届いても(created→updated)convertedは1回だけ(べき等)', async () => {
+  const email = 'webhook-trial-convert-twice@example.com';
+  await createPendingTrial(email);
+  await confirmTrial(email);
+
+  const customerId = wireCustomer(email);
+  fakeStripe.__seedCustomer(customerId, { email });
+
+  await handleSubscriptionEvent(subscriptionCreatedEvent(customerId));
+  const firstConvertedAt = (await getTrialRecord(email)).convertedAt;
+
+  await handleSubscriptionEvent({
+    type: 'customer.subscription.updated',
+    data: { object: { id: `sub_${customerId}`, customer: customerId, status: 'active' } },
+  });
+  const secondConvertedAt = (await getTrialRecord(email)).convertedAt;
+
+  assert.equal(secondConvertedAt, firstConvertedAt, '2回目はconvertedAtを上書きしない(markTrialConverted()のべき等性)');
 });

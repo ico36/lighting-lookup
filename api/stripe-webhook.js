@@ -30,6 +30,7 @@ import { stripe, invalidateSubscriptionCache } from '../lib/subscription';
 import { assignMemberNoIfMissing } from '../lib/memberNo';
 import { maybeSendWelcomeEmail } from '../lib/welcomeEmail';
 import { syncContractStatus } from '../lib/contractStats';
+import { convertTrialIfEligible } from '../lib/trialStats';
 
 export const config = {
   api: {
@@ -101,12 +102,28 @@ export async function handleSubscriptionEvent(event) {
     console.error(`[stripe-webhook] ${email} のウェルカムメール送信確認に失敗しました:`, err);
   }
 
-  // 経営統計(lib/contractStats.js)の「現在有効」SETを更新する。他の処理の結果には
-  // 影響させない(独立したtry/catch)。
+  // 経営統計(lib/contractStats.js)の「現在有効」SETを更新する。戻り値(現在
+  // 有効かどうか)を、お試しからの切り替え判定(下記)にそのまま使い回す
+  // (追加のStripe往復を発生させないため)。他の処理の結果には影響させない
+  // (独立したtry/catch)。
+  let isActive = false;
   try {
-    await syncContractStatus(email);
+    isActive = await syncContractStatus(email);
   } catch (err) {
     console.error(`[stripe-webhook] ${email} の契約状態の同期(経営統計)に失敗しました:`, err);
+  }
+
+  // 無料お試しから契約への切り替え(工程9、決定事項5・6)。照明サーチの有効な
+  // 契約が確認できた場合だけconvertTrialIfEligible()を呼ぶ(未決済・解約済みの
+  // イベントでは呼ばない)。申し込み完了の戻り先(api/trial-convert.js)・日次cron
+  // (api/cron/process-cases.js)も同じ関数を呼ぶため、どれが先に成立しても
+  // trial:{email}の状態・集計は1回しか変化しない。
+  if (isActive) {
+    try {
+      await convertTrialIfEligible(email);
+    } catch (err) {
+      console.error(`[stripe-webhook] ${email} のお試しから契約への切り替えに失敗しました:`, err);
+    }
   }
 }
 

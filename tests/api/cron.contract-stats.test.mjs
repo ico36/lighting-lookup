@@ -22,6 +22,7 @@ import * as fakeStripe from '../support/fakes/stripe.mjs';
 import * as fakeBlob from '../support/fakes/blob.mjs';
 import { __resetFakeRedis, redis } from '../support/fakes/redis.mjs';
 import { fakeReq, fakeRes } from '../support/fakeHttp.mjs';
+import { createPendingTrial, confirmTrial, getTrialRecord } from '../../lib/trial.js';
 
 const CRON_SECRET = 'test-cron-secret';
 const REAL_FETCH = globalThis.fetch;
@@ -106,4 +107,54 @@ test('cronのJSON結果にweeklyStatsEmailが含まれる(配線確認。詳細�
   assert.equal(res.statusCode, 200, JSON.stringify(res.body));
   assert.ok('weeklyStatsEmail' in res.body);
   assert.ok('ran' in res.body.weeklyStatsEmail);
+});
+
+// --- 無料お試しから契約への切り替えの保険(工程9、ステップ6b) ---
+// 会員番号採番・経営統計と同じcandidates(seenEmails)を使い回すため、
+// trial:indexのメールアドレスを1人ずつStripeに問い合わせない設計を確認する。
+
+test('trial:indexにあるメールアドレスが今回のcandidatesに含まれていればconvertedにする(追加のStripe往復なし)', async () => {
+  const email = 'cron-trial-convert@example.com';
+  await createPendingTrial(email);
+  await confirmTrial(email);
+  wireActiveSubscription({ id: 'sub_trial_convert', customerId: 'cus_trial_convert', email });
+
+  const res = await callCron();
+
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(res.body.trialConvert.checked, 1);
+  assert.equal(res.body.trialConvert.converted, 1);
+  const trial = await getTrialRecord(email);
+  assert.equal(trial.status, 'converted');
+});
+
+test('trial:indexにあるがcandidatesに含まれない(まだ契約していない)メールアドレスはconfirmedのまま', async () => {
+  const email = 'cron-trial-not-yet@example.com';
+  await createPendingTrial(email);
+  await confirmTrial(email);
+  // Stripeに誰も契約していない状態(customers.list等は既定のまま)。
+
+  const res = await callCron();
+
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(res.body.trialConvert.checked, 0, 'candidatesに含まれないのでチェック対象にもならないはず');
+  const trial = await getTrialRecord(email);
+  assert.equal(trial.status, 'confirmed');
+});
+
+test('KYノートのみの契約(照明サーチのPriceを含まない)ではconvertedにしない', async () => {
+  const email = 'cron-trial-ky-only@example.com';
+  await createPendingTrial(email);
+  await confirmTrial(email);
+  wireActiveSubscription({ id: 'sub_trial_ky', customerId: 'cus_trial_ky', email, priceId: 'price_ky_note_test' });
+
+  const res = await callCron();
+
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  // price_ky_note_testは照明サーチのPrice IDホワイトリストに無いため、
+  // candidatesにもseenEmailsにも載らない(ステップ4のcandidates自体がPrice指定で
+  // 絞り込んでいるため)。
+  assert.equal(res.body.trialConvert.checked, 0);
+  const trial = await getTrialRecord(email);
+  assert.equal(trial.status, 'confirmed');
 });
