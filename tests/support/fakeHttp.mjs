@@ -20,13 +20,15 @@ export function fakeReq(body, overrides = {}) {
 
 /**
  * res.status(code).json(obj) を記録するだけのスタブ。
- * setHeader()は405応答(Allow ヘッダ)向けの呼び出しを受け止めるだけのno-op。
- * @returns {{status: Function, json: Function, setHeader: Function, statusCode: number|null, body: any}}
+ * setHeader()は呼び出し内容をres.headersに記録する(例: 405応答のAllowヘッダ、
+ * api/reset-password.jsのトライアル確定が成功した際のSet-Cookie)。
+ * @returns {{status: Function, json: Function, setHeader: Function, statusCode: number|null, body: any, headers: object}}
  */
 export function fakeRes() {
   const res = {
     statusCode: null,
     body: undefined,
+    headers: {},
     status(code) {
       res.statusCode = code;
       return res;
@@ -35,7 +37,8 @@ export function fakeRes() {
       res.body = payload;
       return res;
     },
-    setHeader() {
+    setHeader(name, value) {
+      res.headers[name] = value;
       return res;
     },
   };

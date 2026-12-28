@@ -11,12 +11,20 @@ import {
   TRIAL_RETENTION_DAYS,
   TRIAL_PLAN_LIMITS,
   TRIAL_INDEX_KEY,
+  TRIAL_DEVICE_COOKIE_NAME,
   trialCanonicalKey,
   getTrialRecord,
   createPendingTrial,
   confirmTrial,
   markTrialConverted,
   isTrialCanonicalEmailUsed,
+  generateTrialDeviceToken,
+  isTrialDeviceUsed,
+  markTrialDeviceUsed,
+  reserveTrialCanonicalEmail,
+  releaseTrialCanonicalEmail,
+  reserveTrialConfirmIp,
+  releaseTrialConfirmIp,
 } from '../../lib/trial.js';
 import { __resetFakeRedis, __getTTLSeconds, redis, redisKey } from '../support/fakes/redis.mjs';
 
@@ -158,4 +166,100 @@ test('isTrialCanonicalEmailUsed(): 未使用ならfalse、使用済み(別の+�
 
 test('isTrialCanonicalEmailUsed(): 対象外ドメインは常にfalse', async () => {
   assert.equal(await isTrialCanonicalEmailUsed('foo+1@example.com'), false);
+});
+
+// --- パスワード確定時の使い回し対策(端末・正規化メール・IP) ---
+
+test('TRIAL_DEVICE_COOKIE_NAMEは"trial_device"', () => {
+  assert.equal(TRIAL_DEVICE_COOKIE_NAME, 'trial_device');
+});
+
+test('端末: 未使用ならfalse、markTrialDeviceUsed()で使用済みになり6か月のTTLが付く', async () => {
+  const token = generateTrialDeviceToken();
+  assert.equal(await isTrialDeviceUsed(token), false);
+
+  await markTrialDeviceUsed(token);
+  assert.equal(await isTrialDeviceUsed(token), true);
+
+  const ttl = __getTTLSeconds(redisKey('trial', 'device', token));
+  assert.ok(Math.abs(ttl - 60 * 60 * 24 * 180) <= 2, `6か月前後のはずが${ttl}秒だった`);
+});
+
+test('端末: トークンが無い(Cookie未送信)場合はfalse', async () => {
+  assert.equal(await isTrialDeviceUsed(null), false);
+  assert.equal(await isTrialDeviceUsed(undefined), false);
+});
+
+test('generateTrialDeviceToken(): 呼ぶたびに異なる値を返す', () => {
+  const a = generateTrialDeviceToken();
+  const b = generateTrialDeviceToken();
+  assert.notEqual(a, b);
+  assert.equal(typeof a, 'string');
+  assert.ok(a.length > 0);
+});
+
+test('正規化メール: SET NXで予約でき、2回目は失敗する(却下)', async () => {
+  const email = 'foo+a@gmail.com';
+  const first = await reserveTrialCanonicalEmail(email);
+  assert.equal(first.claimed, true);
+
+  // 別の「+」違いでも同じ正規化キーを奪い合う
+  const second = await reserveTrialCanonicalEmail('foo+b@gmail.com');
+  assert.equal(second.claimed, false);
+});
+
+test('正規化メール: 対象外ドメインは常にclaimed:true(制約なし)', async () => {
+  const result = await reserveTrialCanonicalEmail('foo+a@example.com');
+  assert.equal(result.claimed, true);
+  assert.equal(result.key, null);
+});
+
+test('正規化メール: releaseTrialCanonicalEmail()で予約を取り消せる(後続の処理が失敗した場合用)', async () => {
+  const email = 'foo+release@gmail.com';
+  const { key } = await reserveTrialCanonicalEmail(email);
+
+  await releaseTrialCanonicalEmail(key);
+
+  const retry = await reserveTrialCanonicalEmail(email);
+  assert.equal(retry.claimed, true, '解放後は再度予約できるはず');
+});
+
+test('正規化メール: release時にkeyがnull(対象外ドメイン)でも何も起きない', async () => {
+  await assert.doesNotReject(() => releaseTrialCanonicalEmail(null));
+});
+
+test('IP: 30日で3件まで確保でき、4件目は拒否される', async () => {
+  const ip = '198.51.100.10';
+  for (let i = 1; i <= 3; i++) {
+    const result = await reserveTrialConfirmIp(ip);
+    assert.equal(result.allowed, true, `${i}件目は許可されるはず`);
+  }
+
+  const fourth = await reserveTrialConfirmIp(ip);
+  assert.equal(fourth.allowed, false);
+
+  // 4件目は内部でロールバック済みなので、カウンタは3のまま
+  assert.equal(await redis.get(redisKey('ratelimit', 'trial-confirm', 'ip', ip)), 3);
+});
+
+test('IP: 当日分の確保には30日のTTLが付く', async () => {
+  const ip = '198.51.100.20';
+  await reserveTrialConfirmIp(ip);
+
+  const ttl = __getTTLSeconds(redisKey('ratelimit', 'trial-confirm', 'ip', ip));
+  assert.ok(Math.abs(ttl - 60 * 60 * 24 * 30) <= 2, `30日前後のはずが${ttl}秒だった`);
+});
+
+test('IP: releaseTrialConfirmIp()で確保した分を戻せる(後続の処理が失敗した場合用)', async () => {
+  const ip = '198.51.100.30';
+  await reserveTrialConfirmIp(ip);
+  await releaseTrialConfirmIp(ip);
+
+  assert.equal(await redis.get(redisKey('ratelimit', 'trial-confirm', 'ip', ip)), 0);
+
+  // 戻した分、再度3件まで確保できる
+  for (let i = 1; i <= 3; i++) {
+    const result = await reserveTrialConfirmIp(ip);
+    assert.equal(result.allowed, true);
+  }
 });
