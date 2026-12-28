@@ -152,6 +152,18 @@ const LIB_PASSKEY_STORE_JS = path.join(REPO_ROOT, 'lib', 'passkeyStore.js');
 // フェイクへ。lib/passkeyPrompt.js自体は本物のまま読み込む。
 const LIB_PASSKEY_PROMPT_JS = path.join(REPO_ROOT, 'lib', 'passkeyPrompt.js');
 
+// lib/trial.js が読む `./redis`(trial:{email}・trial:index・trial:canonical:*の
+// 読み書き)も同じフェイクへ。lib/trial.js自体は本物のまま読み込む。
+const LIB_TRIAL_JS = path.join(REPO_ROOT, 'lib', 'trial.js');
+
+// lib/trialQuota.js が読む `./redis`(trial:quota:*のカウンタ)も同じフェイクへ。
+// `./trial`(TRIAL_SEARCH_LIMIT等の定数)・`./dateMath`は通常どおり本物を読み込む。
+const LIB_TRIAL_QUOTA_JS = path.join(REPO_ROOT, 'lib', 'trialQuota.js');
+
+// lib/trialStats.js が読む `./redis`(trial:counted:*・trial:stats:*の読み書き)も
+// 同じフェイクへ。`./trial`(getTrialRecord)・`./dateMath`は本物を読み込む。
+const LIB_TRIAL_STATS_JS = path.join(REPO_ROOT, 'lib', 'trialStats.js');
+
 // api/webauthn/register-options.js・register-verify.js・passkeys.js・prompt.js が
 // 読む `../_auth` をフェイクへ。これらはapi/company.js・api/cases/*と同じ考え方
 // (「誰でログイン中か」はテスト側が直接差し込みたい設定であり、本題のパスキー
@@ -237,7 +249,10 @@ export async function resolve(specifier, context, nextResolve) {
       parentPath === LIB_STATS_SNAPSHOTS_JS ||
       parentPath === LIB_STATS_WEEKLY_EMAIL_JS ||
       parentPath === LIB_PASSKEY_STORE_JS ||
-      parentPath === LIB_PASSKEY_PROMPT_JS
+      parentPath === LIB_PASSKEY_PROMPT_JS ||
+      parentPath === LIB_TRIAL_JS ||
+      parentPath === LIB_TRIAL_QUOTA_JS ||
+      parentPath === LIB_TRIAL_STATS_JS
     ) {
       return { url: new URL('redis.mjs', FAKES_DIR).href, shortCircuit: true };
     }

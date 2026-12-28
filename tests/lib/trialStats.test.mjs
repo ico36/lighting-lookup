@@ -1,0 +1,145 @@
+// tests/lib/trialStats.test.mjs
+// lib/trialStats.js の単体テスト。無料お試しの匿名の月次集計(書き込み部分のみ、
+// 表示・アンケートは別工程)を対象にする。
+
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { recordTrialStatsEvent, TRIAL_STATS_EVENTS } from '../../lib/trialStats.js';
+import { createPendingTrial, confirmTrial } from '../../lib/trial.js';
+import { jstYearMonthString } from '../../lib/dateMath.js';
+import { __resetFakeRedis, redis, redisKey } from '../support/fakes/redis.mjs';
+
+beforeEach(() => {
+  __resetFakeRedis();
+  delete process.env.TRIAL_STATS_EXCLUDE_EMAILS;
+});
+
+test('初回の加算は成功し、月次カウンタが1増える', async () => {
+  const email = 'event-once@example.com';
+  const createdAt = Date.now();
+
+  const result = await recordTrialStatsEvent(email, 'sent', { createdAt });
+
+  assert.equal(result.recorded, true);
+  const yearMonth = jstYearMonthString(createdAt);
+  assert.equal(result.yearMonth, yearMonth);
+  assert.equal(await redis.get(redisKey('trial', 'stats', yearMonth, 'sent')), 1);
+});
+
+test('同じemail・同じeventの2回目は数えない(二重計上防止)', async () => {
+  const email = 'event-dedup@example.com';
+  const createdAt = Date.now();
+
+  await recordTrialStatsEvent(email, 'sent', { createdAt });
+  const second = await recordTrialStatsEvent(email, 'sent', { createdAt });
+
+  assert.equal(second.recorded, false);
+  assert.equal(second.reason, 'already_counted');
+  const yearMonth = jstYearMonthString(createdAt);
+  assert.equal(await redis.get(redisKey('trial', 'stats', yearMonth, 'sent')), 1, '2回目は加算されないはず');
+});
+
+test('確認メールの再送も1人として数える(同じemailなら既に計上済み)', async () => {
+  const email = 'resend-once@example.com';
+  const createdAt = Date.now();
+
+  const first = await recordTrialStatsEvent(email, 'sent', { createdAt });
+  assert.equal(first.recorded, true);
+
+  // 再送要求のたびにapi/trial-signup.js(別工程)がrecordTrialStatsEvent('sent')を
+  // 呼ぶ想定だが、2回目以降は既に計上済みのため増えない。
+  const resend1 = await recordTrialStatsEvent(email, 'sent', { createdAt });
+  const resend2 = await recordTrialStatsEvent(email, 'sent', { createdAt });
+  assert.equal(resend1.recorded, false);
+  assert.equal(resend2.recorded, false);
+
+  const yearMonth = jstYearMonthString(createdAt);
+  assert.equal(await redis.get(redisKey('trial', 'stats', yearMonth, 'sent')), 1);
+});
+
+test('同じemailでも別のeventは別々に数えられる', async () => {
+  const email = 'multi-event@example.com';
+  const createdAt = Date.now();
+
+  await recordTrialStatsEvent(email, 'sent', { createdAt });
+  await recordTrialStatsEvent(email, 'confirmed', { createdAt });
+
+  const yearMonth = jstYearMonthString(createdAt);
+  assert.equal(await redis.get(redisKey('trial', 'stats', yearMonth, 'sent')), 1);
+  assert.equal(await redis.get(redisKey('trial', 'stats', yearMonth, 'confirmed')), 1);
+});
+
+test('集計の月は出来事が起きた月ではなく、createdAtの月に揃える', async () => {
+  const email = 'month-alignment@example.com';
+  // 2026-11に確認メールを送り、2026-12(翌月)に確認(パスワード設定)したと仮定する。
+  const createdAt = Date.UTC(2026, 10, 25, 3, 0, 0); // 2026-11-25 12:00 JST
+  const confirmedAt = Date.UTC(2026, 11, 2, 3, 0, 0); // 2026-12-02 12:00 JST
+
+  await recordTrialStatsEvent(email, 'sent', { createdAt });
+  // confirmedイベントを記録する時点のcreatedAtも、出来事(confirm)の月ではなく
+  // 元のcreatedAt(sent時点)の月を使う。
+  await recordTrialStatsEvent(email, 'confirmed', { createdAt });
+
+  const sentMonth = jstYearMonthString(createdAt);
+  const confirmedEventMonth = jstYearMonthString(confirmedAt);
+  assert.notEqual(sentMonth, confirmedEventMonth, '前提: 月をまたいでいること');
+
+  assert.equal(await redis.get(redisKey('trial', 'stats', sentMonth, 'sent')), 1);
+  assert.equal(await redis.get(redisKey('trial', 'stats', sentMonth, 'confirmed')), 1, 'confirmedもcreatedAtの月(sentと同じ月)に計上されるはず');
+  assert.equal(await redis.get(redisKey('trial', 'stats', confirmedEventMonth, 'confirmed')), null, '出来事が起きた月には計上されないはず');
+});
+
+test('createdAtを渡さない場合はtrial:{email}から読む', async () => {
+  const email = 'lookup-created-at@example.com';
+  const createdAt = Date.now() - 86_400_000;
+  await createPendingTrial(email, { now: createdAt });
+  await confirmTrial(email, { now: Date.now() });
+
+  const result = await recordTrialStatsEvent(email, 'confirmed');
+
+  assert.equal(result.yearMonth, jstYearMonthString(createdAt));
+});
+
+test('createdAtもtrial記録も無ければ現在時刻の月を使う', async () => {
+  const email = 'no-record-fallback@example.com';
+  const before = jstYearMonthString(Date.now());
+
+  const result = await recordTrialStatsEvent(email, 'sent');
+
+  assert.equal(result.yearMonth, before);
+});
+
+test('TRIAL_STATS_EXCLUDE_EMAILSに含まれるメールアドレスは加算しない', async () => {
+  process.env.TRIAL_STATS_EXCLUDE_EMAILS = 'tester@example.com, Another@Example.com';
+  const createdAt = Date.now();
+
+  const result = await recordTrialStatsEvent('tester@example.com', 'sent', { createdAt });
+  assert.equal(result.recorded, false);
+  assert.equal(result.reason, 'excluded');
+
+  // 大文字小文字・前後空白を無視して一致させる
+  const result2 = await recordTrialStatsEvent('another@example.com', 'sent', { createdAt });
+  assert.equal(result2.recorded, false);
+
+  const yearMonth = jstYearMonthString(createdAt);
+  assert.equal(await redis.get(redisKey('trial', 'stats', yearMonth, 'sent')), null);
+  // 除外されたメールアドレスでもtrial:counted:{email}自体に印を残さない
+  // (除外は「集計に乗せない」だけであり、個人データの扱いを変えるものではない)
+  assert.equal(await redis.hgetall(redisKey('trial', 'counted', 'tester@example.com')), null);
+});
+
+test('除外されていないメールアドレスは通常どおり加算される', async () => {
+  process.env.TRIAL_STATS_EXCLUDE_EMAILS = 'tester@example.com';
+  const createdAt = Date.now();
+
+  const result = await recordTrialStatsEvent('someone-else@example.com', 'sent', { createdAt });
+  assert.equal(result.recorded, true);
+});
+
+test('未知のeventを渡すとエラーになる', async () => {
+  await assert.rejects(
+    () => recordTrialStatsEvent('x@example.com', 'unknown-event'),
+    new RegExp(TRIAL_STATS_EVENTS.join('|'))
+  );
+});
