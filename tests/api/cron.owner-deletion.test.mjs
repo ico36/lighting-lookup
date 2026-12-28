@@ -15,6 +15,8 @@ import * as fakeBlob from '../support/fakes/blob.mjs';
 import { __resetFakeRedis, __getZScore, __makeDelFail, redis, redisKey } from '../support/fakes/redis.mjs';
 import { fakeReq, fakeRes } from '../support/fakeHttp.mjs';
 import { createCase, getCase } from '../../lib/cases.js';
+import { savePasskey, listPasskeys, getOrCreateWebauthnUserId } from '../../lib/passkeyStore.js';
+import { recordPasskeyPromptDismissal } from '../../lib/passkeyPrompt.js';
 import {
   OWNER_DELETION_SCHEDULE_KEY,
   OWNER_DELETION_RETENTION_MONTHS,
@@ -304,10 +306,26 @@ test('Pass3b: Blobロゴ削除の失敗は続行し、Redis側は削除されス
   assert.equal(__getZScore(OWNER_DELETION_SCHEDULE_KEY, email), null, 'Blobのみの失敗なので予定は消してよい');
 });
 
-test('Pass3b: Redis側の削除に失敗したら予定を残し翌日再試行する', async () => {
+test('Pass3b: 索引/会員番号の削除に失敗したら予定を残し翌日再試行する', async () => {
   process.env.OWNER_DELETION_DRY_RUN = 'false';
   const email = 'redis-fail@example.com';
   await setCompany(email);
+  await redis.zadd(OWNER_DELETION_SCHEDULE_KEY, { score: Date.now() - 1000, member: email });
+  fakeStripe.__setHandler('customers.list', async () => ({ data: [] }));
+  __makeDelFail(redisKey('ls_member_no', 'by_email', email));
+
+  const res = await callCron();
+
+  assert.deepEqual(res.body.ownerDeletion.deleted, []);
+  assert.ok(res.body.ownerDeletion.errors.some((e) => e.step === 'redis-cleanup'));
+  assert.ok(__getZScore(OWNER_DELETION_SCHEDULE_KEY, email) !== null, '予定は残る(翌日再試行のため)');
+});
+
+test('Pass3b: company/tosの削除に失敗したら予定を残し翌日再試行する(company/tosは最後に消すため、他の削除は既に完了している)', async () => {
+  process.env.OWNER_DELETION_DRY_RUN = 'false';
+  const email = 'company-tos-fail@example.com';
+  await setCompany(email);
+  await redis.set(redisKey('password', email), { hash: 'x', updatedAt: Date.now() });
   await redis.zadd(OWNER_DELETION_SCHEDULE_KEY, { score: Date.now() - 1000, member: email });
   fakeStripe.__setHandler('customers.list', async () => ({ data: [] }));
   __makeDelFail(redisKey('company', email));
@@ -315,8 +333,10 @@ test('Pass3b: Redis側の削除に失敗したら予定を残し翌日再試行�
   const res = await callCron();
 
   assert.deepEqual(res.body.ownerDeletion.deleted, []);
-  assert.ok(res.body.ownerDeletion.errors.some((e) => e.step === 'redis-cleanup'));
+  assert.ok(res.body.ownerDeletion.errors.some((e) => e.step === 'company-tos'));
   assert.ok(__getZScore(OWNER_DELETION_SCHEDULE_KEY, email) !== null, '予定は残る(翌日再試行のため)');
+  // company/tosより前の削除(今回はパスワード)は既に完了している。
+  assert.equal(await redis.get(redisKey('password', email)), null, 'パスワードは既に削除されている');
 });
 
 test('Pass3b: 削除直前のStripe再確認が失敗したら予定を残し翌日再試行する', async () => {
@@ -590,6 +610,106 @@ test('Pass3b: Stripe顧客のls_member_no削除が失敗したら、予定を残
   assert.ok(__getZScore(OWNER_DELETION_SCHEDULE_KEY, email) !== null, '予定は残る(翌日再試行のため)');
   // Redis側(company等)は先に消えてしまっているが、会員番号削除の失敗で
   // 全体としては「未完了」のまま翌日再試行される(既存のhasNonBlobFailureと同じ扱い)。
+});
+
+// --- パスワード・パスキー関連データの削除 ----------------------------------
+// 2026-12の無料お試し機能の設計時の洗い出しで、password:{email}・passkeys:{email}・
+// passkeyOwner:{credentialID}・webauthnUserId:{email}・passkeyPrompt:{email}が
+// 削除対象から漏れていたことが発覚(決定事項、独立コミットで修正)。
+
+test('Pass3b: ドライラン時、hasPassword/passkeyCountがdryRunTargetsに含まれる', async () => {
+  const email = 'dryrun-password-passkey@example.com';
+  await setCompany(email);
+  await redis.set(redisKey('password', email), { hash: 'x', updatedAt: Date.now() });
+  await savePasskey(email, 'cred-1', { publicKey: 'pk', counter: 0, transports: [], createdAt: Date.now(), lastUsedAt: null, backedUp: false });
+  await redis.zadd(OWNER_DELETION_SCHEDULE_KEY, { score: Date.now() - 1000, member: email });
+  fakeStripe.__setHandler('customers.list', async () => ({ data: [] }));
+
+  const res = await callCron();
+
+  assert.equal(res.body.ownerDeletion.dryRunTargets.length, 1);
+  assert.equal(res.body.ownerDeletion.dryRunTargets[0].hasPassword, true);
+  assert.equal(res.body.ownerDeletion.dryRunTargets[0].passkeyCount, 1);
+  // ドライランなので実際には消えていない
+  assert.ok(await redis.get(redisKey('password', email)));
+  assert.equal((await listPasskeys(email)).length, 1);
+});
+
+test('Pass3b: 実削除時、パスワード・パスキー(登録済みクレデンシャル・逆引き・WebAuthnのuser.id・案内バナー表示状態)・移行スクリプトの送信済みフラグがすべて消える', async () => {
+  process.env.OWNER_DELETION_DRY_RUN = 'false';
+  const email = 'real-password-passkey@example.com';
+  await setCompany(email);
+  await redis.set(redisKey('password', email), { hash: 'x', updatedAt: Date.now() });
+  await redis.set(redisKey('pwreset-migration', 'sent', email), '1');
+  await savePasskey(email, 'cred-a', { publicKey: 'pk-a', counter: 0, transports: [], createdAt: Date.now(), lastUsedAt: null, backedUp: false });
+  await savePasskey(email, 'cred-b', { publicKey: 'pk-b', counter: 0, transports: [], createdAt: Date.now(), lastUsedAt: null, backedUp: false });
+  const webauthnUserId = await getOrCreateWebauthnUserId(email);
+  await recordPasskeyPromptDismissal(email);
+  await redis.zadd(OWNER_DELETION_SCHEDULE_KEY, { score: Date.now() - 1000, member: email });
+
+  fakeStripe.__setHandler('customers.list', async () => ({ data: [] }));
+
+  const res = await callCron();
+
+  assert.deepEqual(res.body.ownerDeletion.deleted, [email]);
+  assert.equal(await redis.get(redisKey('password', email)), null, 'パスワードが消えること');
+  assert.equal(await redis.get(redisKey('pwreset-migration', 'sent', email)), null, '移行スクリプトの送信済みフラグが消えること');
+  assert.deepEqual(await listPasskeys(email), [], '登録済みパスキーが消えること');
+  assert.equal(await redis.get(redisKey('passkeyOwner', 'cred-a')), null, 'credentialIDからの逆引きも消えること');
+  assert.equal(await redis.get(redisKey('passkeyOwner', 'cred-b')), null, 'credentialIDからの逆引きも消えること');
+  assert.equal(await redis.get(redisKey('webauthnUserId', email)), null, 'WebAuthnのuser.idが消えること');
+  assert.equal(await redis.get(redisKey('passkeyPrompt', email)), null, 'パスキー案内バナーの表示状態が消えること');
+  assert.ok(webauthnUserId, '前提: webauthnUserIdが発行されていたこと');
+});
+
+test('Pass3b: passkeyOwnerの削除に一部失敗したら、passkeys:{email}(Hash本体)は消さずに残し、翌日再試行できるようにする', async () => {
+  process.env.OWNER_DELETION_DRY_RUN = 'false';
+  const email = 'passkey-owner-fail@example.com';
+  await setCompany(email);
+  await savePasskey(email, 'cred-a', { publicKey: 'pk-a', counter: 0, transports: [], createdAt: Date.now(), lastUsedAt: null, backedUp: false });
+  await savePasskey(email, 'cred-b', { publicKey: 'pk-b', counter: 0, transports: [], createdAt: Date.now(), lastUsedAt: null, backedUp: false });
+  await redis.zadd(OWNER_DELETION_SCHEDULE_KEY, { score: Date.now() - 1000, member: email });
+  fakeStripe.__setHandler('customers.list', async () => ({ data: [] }));
+  // cred-bの逆引き(passkeyOwner)だけ削除を失敗させる(cred-aは正常に消える想定)。
+  __makeDelFail(redisKey('passkeyOwner', 'cred-b'));
+
+  const res = await callCron();
+
+  assert.deepEqual(res.body.ownerDeletion.deleted, []);
+  assert.ok(res.body.ownerDeletion.errors.some((e) => e.step === 'passkey'));
+  assert.ok(__getZScore(OWNER_DELETION_SCHEDULE_KEY, email) !== null, '予定は残る(翌日再試行のため)');
+
+  // passkeys:{email}(Hash本体)は、全credentialIDのpasskeyOwner削除が完了するまで
+  // 消してはいけない。cred-bの逆引き削除に失敗した時点でHash本体の削除は
+  // 試みていないはずなので、cred-a・cred-bとも翌日のlistPasskeys()でまだ見つかる。
+  const remaining = await listPasskeys(email);
+  assert.deepEqual(
+    remaining.map((p) => p.credentialID).sort(),
+    ['cred-a', 'cred-b'],
+    'Hash本体は手つかずのまま残り、両方のcredentialIDがまだ見つかるはず'
+  );
+  assert.equal(await redis.get(redisKey('passkeyOwner', 'cred-a')), null, 'cred-a側の逆引きは正常に削除されている');
+});
+
+test('Pass3b: パスワード削除に失敗しても他の削除(company/tos等)は続行し、予定だけ残して翌日パスワード削除を再試行する', async () => {
+  process.env.OWNER_DELETION_DRY_RUN = 'false';
+  const email = 'password-fail@example.com';
+  await setCompany(email);
+  await redis.set(redisKey('password', email), { hash: 'x', updatedAt: Date.now() });
+  await redis.zadd(OWNER_DELETION_SCHEDULE_KEY, { score: Date.now() - 1000, member: email });
+  fakeStripe.__setHandler('customers.list', async () => ({ data: [] }));
+  __makeDelFail(redisKey('password', email));
+
+  const res = await callCron();
+
+  // 各削除ステップは独立しており(blob-logo・case等の既存ステップと同じ方針)、
+  // パスワード削除1つが失敗しても他のステップ(company/tos含む)は続行して
+  // 成功する。全体としては「未完了」のまま、予定だけ残して翌日パスワード削除を
+  // 再試行する(hasNonBlobFailureが'password'ステップの失敗を検出するため)。
+  assert.deepEqual(res.body.ownerDeletion.deleted, []);
+  assert.ok(res.body.ownerDeletion.errors.some((e) => e.step === 'password'));
+  assert.ok(__getZScore(OWNER_DELETION_SCHEDULE_KEY, email) !== null, '予定は残る(翌日再試行のため)');
+  assert.equal(await redis.get(redisKey('company', email)), null, 'companyは他のステップとして正常に削除される');
 });
 
 test('猶予短縮が無効(production)なら、それらしいconsole.warnは出ない', async () => {
