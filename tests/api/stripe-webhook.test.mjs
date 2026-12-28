@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import { handleSubscriptionEvent } from '../../api/stripe-webhook.js';
 import { CONTRACT_STATUS_ACTIVE_KEY } from '../../lib/contractStats.js';
 import { welcomeEmailSentKey } from '../../lib/welcomeEmail.js';
+import { getSubscriptionStateCached } from '../../lib/subscription.js';
 import * as fakeStripe from '../support/fakes/stripe.mjs';
 import { __resetFakeRedis, redis, redisKey } from '../support/fakes/redis.mjs';
 
@@ -262,4 +263,48 @@ test('customer.subscription.deleted: 会員番号・ウェルカムメールに�
   assert.equal(await redis.get(redisKey('ls_member_no', 'by_email', email)), null, '会員番号は採番されない');
   assert.equal(fetchCalls.length, 0, 'ウェルカムメール(Resend)は送られない');
   assert.equal(await redis.get(welcomeEmailSentKey(`sub_${customerId}`)), null, '送信済みフラグも立たない');
+});
+
+// --- サブスク状態キャッシュ(subcheck:*)の即時破棄 ---
+//
+// 新規契約直後にログインしても最大1時間(SUBSCRIPTION_CACHE_TTL_SECONDS)古い
+// 「無契約」状態を見続けてしまう不具合の修正。契約済みのプラン変更
+// (api/checkout.jsのupdate-plan)には元々invalidateSubscriptionCache()の呼び出しが
+// あったが、新規契約(Webhook)の経路には無かった。
+
+test('customer.subscription.created: 事前にキャッシュされていた無契約状態を破棄し、直後のログインが新しい状態を見る', async () => {
+  const email = 'webhook-cache-invalidate@example.com';
+
+  // 1. 契約前の状態を先にキャッシュさせる(無契約=customerが見つからない状態)。
+  fakeStripe.__setHandler('customers.list', async () => ({ data: [] }));
+  const before = await getSubscriptionStateCached(email);
+  assert.equal(before.active, false, '前提: 契約前はactive=falseがキャッシュされている');
+
+  // 2. 契約が成立し、Webhookが届く。
+  const customerId = wireCustomer(email);
+  fakeStripe.__seedCustomer(customerId, { email });
+  await handleSubscriptionEvent(subscriptionCreatedEvent(customerId));
+
+  // 3. キャッシュを破棄していなければ、ここでも手順1の古いactive=falseを
+  //    そのまま返してしまう(最大1時間)。
+  const after = await getSubscriptionStateCached(email);
+  assert.equal(after.active, true, 'Webhook直後はキャッシュを介さず最新の契約状態(active=true)を返すべき');
+});
+
+test('customer.subscription.deleted: 事前にキャッシュされていた有効状態を破棄する', async () => {
+  const email = 'webhook-cache-invalidate-deleted@example.com';
+
+  const customerId = wireCustomer(email);
+  fakeStripe.__seedCustomer(customerId, { email });
+  const before = await getSubscriptionStateCached(email);
+  assert.equal(before.active, true, '前提: 契約中はactive=trueがキャッシュされている');
+
+  wireCustomer(email, { customerId, status: 'canceled' });
+  await handleSubscriptionEvent({
+    type: 'customer.subscription.deleted',
+    data: { object: { id: `sub_${customerId}`, customer: customerId, status: 'canceled' } },
+  });
+
+  const after = await getSubscriptionStateCached(email);
+  assert.equal(after.active, false, '解約直後はキャッシュを介さず最新の状態(active=false)を返すべき');
 });

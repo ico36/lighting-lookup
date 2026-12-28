@@ -26,7 +26,7 @@
 // 必要な環境変数: STRIPE_WEBHOOK_SECRET（StripeダッシュボードでこのURLを
 // Webhookエンドポイントとして登録した際に発行される signing secret）。
 
-import { stripe } from '../lib/subscription';
+import { stripe, invalidateSubscriptionCache } from '../lib/subscription';
 import { assignMemberNoIfMissing } from '../lib/memberNo';
 import { maybeSendWelcomeEmail } from '../lib/welcomeEmail';
 import { syncContractStatus } from '../lib/contractStats';
@@ -76,6 +76,16 @@ export async function handleSubscriptionEvent(event) {
     return;
   }
   if (!email) return;
+
+  // サブスク状態キャッシュ(最大1時間、lib/subscription.jsのgetSubscriptionStateCached())を
+  // 即座に捨てる。これが無いと、新規契約直後にログインしても最大1時間古い
+  // (無契約の)状態を見続けてしまう。他の処理より先に・独立したtry/catchで行う
+  // (ここが失敗しても、会員番号採番等の以降の処理は継続させる)。
+  try {
+    await invalidateSubscriptionCache(email);
+  } catch (err) {
+    console.error(`[stripe-webhook] ${email} のサブスク状態キャッシュ破棄に失敗しました:`, err);
+  }
 
   try {
     await assignMemberNoIfMissing(email);
