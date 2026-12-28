@@ -120,6 +120,45 @@ test('buildPrefectureStats(): 値がJSON文字列(mgetがパースをあきら�
   assert.deepEqual(result.byPrefecture, { '東京都': 1 });
 });
 
+// --- 工程12: 無料お試し中(契約に至っていない)ユーザーの除外 ---------------
+
+test('buildPrefectureStats(): excludeEmailsに含まれるアカウントは集計から除外する(お試し中)', () => {
+  const keys = ['company:trial@example.com', 'company:user@example.com'];
+  const values = [
+    { name: 'お試し中の会社', prefecture: '東京都' },
+    { name: '契約中の会社', prefecture: '東京都' },
+  ];
+
+  const result = buildPrefectureStats(keys, values, { excludeEmails: new Set(['trial@example.com']) });
+
+  assert.equal(result.total, 1, 'お試し中を除いた件数のみ数える');
+  assert.deepEqual(result.byPrefecture, { '東京都': 1 });
+});
+
+test('buildPrefectureStats(): excludeEmailsを渡さなければ従来どおり全員を集計する(後方互換)', () => {
+  const keys = ['company:a@example.com'];
+  const values = [{ name: 'A社', prefecture: '東京都' }];
+
+  const result = buildPrefectureStats(keys, values);
+
+  assert.equal(result.total, 1);
+});
+
+test('buildPrefectureStats(): 管理者除外とexcludeEmails(お試し中)除外は両方同時に効く', () => {
+  process.env.ADMIN_EMAILS = 'admin@example.com';
+  const keys = ['company:admin@example.com', 'company:trial@example.com', 'company:user@example.com'];
+  const values = [
+    { name: '管理者', prefecture: '東京都' },
+    { name: 'お試し中', prefecture: '東京都' },
+    { name: '契約中', prefecture: '大阪府' },
+  ];
+
+  const result = buildPrefectureStats(keys, values, { excludeEmails: new Set(['trial@example.com']) });
+
+  assert.equal(result.total, 1);
+  assert.deepEqual(result.byPrefecture, { '大阪府': 1 });
+});
+
 test('buildPrefectureStats(): 値が壊れたJSON文字列ならJSON.parseに失敗し、集計対象から無視する', () => {
   const keys = ['company:a@example.com', 'company:broken@example.com'];
   const values = [{ name: 'A社', prefecture: '東京都' }, 'これはJSONではない文字列'];

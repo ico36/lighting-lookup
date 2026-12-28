@@ -180,6 +180,12 @@ const WEBAUTHN_PROMPT_JS = path.join(REPO_ROOT, 'api', 'webauthn', 'prompt.js');
 const WEBAUTHN_LOGIN_OPTIONS_JS = path.join(REPO_ROOT, 'api', 'webauthn', 'login-options.js');
 const WEBAUTHN_LOGIN_VERIFY_JS = path.join(REPO_ROOT, 'api', 'webauthn', 'login-verify.js');
 
+// api/info/[type].js が読む `../../lib/redis`(admin-prefecture-statsのcompany:*
+// SCAN/MGET、工程12で追加したtrial:index参照)も同じフェイクへ。api/info/[type].js
+// 自体・lib/companyStats.js・lib/trial.js(自身の`./redis`は既にLIB_TRIAL_JSの
+// ルールでフェイク済み)は本物のまま読み込む。
+const API_INFO_TYPE_JS = path.join(REPO_ROOT, 'api', 'info', '[type].js');
+
 export async function resolve(specifier, context, nextResolve) {
   // 1. Stripe SDK 全体をフェイクへ。実SDKは一切ロードしない
   //    （ネットワークに出ず、呼び出し内容をテストが検証できるようにするため）。
@@ -285,7 +291,8 @@ export async function resolve(specifier, context, nextResolve) {
     if (
       parentPath === CRON_PROCESS_CASES_JS ||
       parentPath === WEBAUTHN_LOGIN_OPTIONS_JS ||
-      parentPath === WEBAUTHN_LOGIN_VERIFY_JS
+      parentPath === WEBAUTHN_LOGIN_VERIFY_JS ||
+      parentPath === API_INFO_TYPE_JS
     ) {
       return { url: new URL('redis.mjs', FAKES_DIR).href, shortCircuit: true };
     }
