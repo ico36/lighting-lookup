@@ -1,6 +1,13 @@
 import { requireAuthWithPlan } from './_auth';
 import { reserveSearch, releaseSearch, quotaFromReservation } from '../lib/quota';
-import { quotaExceededBody } from '../lib/responses';
+import { reserveTrialSearch, releaseTrialSearch, trialQuotaFromReservation, TrialQuotaUnavailableError } from '../lib/trialQuota';
+import { recordTrialStatsEvent } from '../lib/trialStats';
+import {
+  quotaExceededBody,
+  trialIndividualLimitExceededBody,
+  trialDailyLimitExceededBody,
+  trialQuotaUnavailableBody,
+} from '../lib/responses';
 
 // 型番テキスト・写真から後継器／互換品をWeb検索付きで調査するAPI
 //
@@ -145,6 +152,7 @@ export default async function handler(req, res) {
   const auth = await requireAuthWithPlan(req, res);
   if (!auth) return; // requireAuthWithPlan内で既に401レスポンス済み
   const { email, limits, period, campaign } = auth;
+  const isTrial = limits.plan === 'trial';
 
   try {
     const { modelNum, note, images } = req.body || {};
@@ -198,11 +206,35 @@ export default async function handler(req, res) {
     // --- 検索回数の枠を確保 ---
     // 入力検証をすべて通過した後、実際にAnthropicを呼ぶ直前に確保する。
     // 400で弾かれる入力（型番も写真も無い、画像が大きすぎる等）で回数を消費させないため。
-    const reservation = await reserveSearch({ email, limits, period });
-    if (!reservation.allowed) {
+    //
+    // 無料お試し(limits.plan === 'trial')は契約者向けのreserveSearch()とは別の
+    // 関数(lib/trialQuota.js)・別のエラーコード(lib/responses.js)を使う。
+    // 個人の上限・全体の上限(1日50回、検索+詳細調査の合算)・確認できない障害を
+    // それぞれ区別し、契約者側の動きは一切変えない(決定事項)。
+    let reservation;
+    if (isTrial) {
+      try {
+        reservation = await reserveTrialSearch(email);
+      } catch (err) {
+        if (err instanceof TrialQuotaUnavailableError) {
+          console.error(`[analyze] ${email} のお試し回数確認に失敗しました:`, err);
+          return res.status(503).json(trialQuotaUnavailableBody());
+        }
+        throw err;
+      }
+      if (!reservation.allowed) {
+        if (reservation.reason === 'DAILY_LIMIT') {
+          return res.status(429).json(await trialDailyLimitExceededBody(email));
+        }
+        return res.status(429).json(trialIndividualLimitExceededBody(reservation));
+      }
+    } else {
       // ボディの組み立ては lib/responses.js に集約（成功時の quota と同じ
       // buildQuota() を通るため、429だけ形が食い違うことがない）
-      return res.status(429).json(quotaExceededBody(reservation, limits, campaign));
+      reservation = await reserveSearch({ email, limits, period });
+      if (!reservation.allowed) {
+        return res.status(429).json(quotaExceededBody(reservation, limits, campaign));
+      }
     }
 
     // ANTHROPIC_TIMEOUT_MS: config.maxDuration（60秒）より短い時間でJS側から
@@ -243,15 +275,31 @@ export default async function handler(req, res) {
       if (!response.ok) {
         console.error('Anthropic API error:', data);
         // 調査結果を返せていないので回数は戻す（利用者から見れば検索は失敗している）。
-        await releaseSearch({ email, period, counted: reservation.counted });
+        if (isTrial) {
+          await releaseTrialSearch(email, reservation);
+        } else {
+          await releaseSearch({ email, period, counted: reservation.counted });
+        }
         return res.status(response.status).json({ error: data.error?.message || 'API error' });
+      }
+
+      if (isTrial) {
+        await recordTrialStatsEvent(email, 'searched');
+        if (reservation.used === reservation.limit) {
+          await recordTrialStatsEvent(email, 'exhausted');
+        }
+        return res.status(200).json({ ...data, quota: trialQuotaFromReservation(reservation) });
       }
       return res.status(200).json({ ...data, quota: quotaFromReservation(reservation, limits, campaign) });
     } catch (err) {
       // Anthropicへの接続失敗・レスポンスのJSON解析失敗・上記タイムアウトによる
       // AbortError(err.name === 'AbortError')など。確保した枠を戻してから
       // 外側のcatchに投げ直す（500レスポンスの生成はそちらに任せる）。
-      await releaseSearch({ email, period, counted: reservation.counted });
+      if (isTrial) {
+        await releaseTrialSearch(email, reservation);
+      } else {
+        await releaseSearch({ email, period, counted: reservation.counted });
+      }
       throw err;
     } finally {
       // fetch()が正常に終わった場合もタイムアウトを解除する（放置しても実害は

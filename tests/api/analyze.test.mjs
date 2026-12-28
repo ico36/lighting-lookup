@@ -1,0 +1,262 @@
+// tests/api/analyze.test.mjs
+// api/analyze.js のテスト。既存(契約者)の経路にはこのファイル以前にテストが
+// 無かったため、ここで回帰の基準を作る(個人の上限・成功・失敗時の枠の戻し)と
+// 合わせて、無料お試し(limits.plan === 'trial')の新しい分岐(個人の上限・全体の
+// 1日上限・確認できない障害を契約者とは別のエラーコードにする)を検証する。
+//
+// Anthropic(https://api.anthropic.com)への呼び出しはグローバルfetchを直接叩くため、
+// globalThis.fetchをこのテストの中だけスタブに差し替える(lib/welcomeEmail.jsの
+// テストと同じ方式)。認証(`./_auth`)はフェイクにせず本物を読み込む
+// (tests/api/auth.requireAuth.test.mjsと同じ方針。requireAuthWithPlan()の実コードを
+// 検証したいため)。
+
+import { test, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+
+import handler from '../../api/analyze.js';
+import { createSessionToken } from '../../api/_auth.js';
+import * as fakeStripe from '../support/fakes/stripe.mjs';
+import { __resetFakeRedis, __makeIncrFail, redis, redisKey } from '../support/fakes/redis.mjs';
+import { fakeReq, fakeRes } from '../support/fakeHttp.mjs';
+import { createPendingTrial, confirmTrial } from '../../lib/trial.js';
+
+const EMAIL = 'analyze-test@example.com';
+const TRIAL_EMAIL = 'analyze-trial-test@example.com';
+const REAL_FETCH = globalThis.fetch;
+
+function authReq(email, body) {
+  return fakeReq(body, { headers: { authorization: `Bearer ${createSessionToken(email)}` } });
+}
+
+function stubAnthropicOk(data = { content: [{ type: 'text', text: '{}' }] }) {
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => data });
+}
+
+function stubAnthropicError(status = 500, data = { error: { message: 'boom' } }) {
+  globalThis.fetch = async () => ({ ok: false, status, json: async () => data });
+}
+
+// 照明サーチの契約(searchLimitをテストごとに変えられるよう、item.priceを
+// defaultPrice()経由ではなく直接組み立てる)。
+function wirePaidCustomer(email, { customerId = `cus_${email}`, searchLimit = 20, status = 'active' } = {}) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  fakeStripe.__setHandler('customers.list', async (params) => {
+    if (params.email !== email) return { data: [] };
+    return { data: [{ id: customerId }] };
+  });
+  fakeStripe.__setHandler('subscriptions.list', async (params) => {
+    if (params.customer !== customerId) return { data: [] };
+    return {
+      data: [{
+        id: `sub_${customerId}`,
+        customer: customerId,
+        status,
+        current_period_start: nowSec,
+        current_period_end: nowSec + 30 * 24 * 60 * 60,
+        items: {
+          data: [{
+            id: `si_${customerId}`,
+            // id は照明サーチのPrice IDホワイトリスト(STRIPE_PRICE_ID_LIGHT)に
+            // 含まれている必要がある(getActiveSubscriptionWithItem()が
+            // allowedPriceIds.has(item.price?.id)で絞り込むため)。metadataだけ
+            // テストごとに差し替える。
+            price: {
+              id: 'price_light_test',
+              metadata: { plan: 'light', search_limit: String(searchLimit), case_limit: '5', retention_days: '30' },
+            },
+          }],
+        },
+      }],
+    };
+  });
+}
+
+beforeEach(() => {
+  fakeStripe.__reset();
+  __resetFakeRedis();
+  process.env.SESSION_SECRET = 'test-session-secret';
+  process.env.ANTHROPIC_API_KEY = 'test-anthropic-key';
+  delete process.env.ADMIN_EMAILS;
+  process.env.STRIPE_PRICE_ID_LIGHT = 'price_light_test';
+  process.env.STRIPE_PRICE_ID_STANDARD = 'price_standard_test';
+  process.env.STRIPE_PRICE_ID_PRO = 'price_pro_test';
+  stubAnthropicOk();
+});
+
+afterEach(() => {
+  globalThis.fetch = REAL_FETCH;
+});
+
+// ===== 契約者(既存の経路、回帰の基準) =====
+
+test('契約者: 成功時は200・quota.plan(契約プラン)が返り、回数が1消費される', async () => {
+  wirePaidCustomer(EMAIL, { searchLimit: 20 });
+
+  const res = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123' }), res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.quota.plan, 'light');
+  assert.equal(res.body.quota.used, 1);
+  assert.equal(res.body.quota.limit, 20);
+  assert.equal(res.body.trial, undefined);
+});
+
+test('契約者: 個人の上限に達すると429・quota_exceededになる(トライアル用のコードは使わない)', async () => {
+  wirePaidCustomer(EMAIL, { searchLimit: 1 });
+
+  const first = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123' }), first);
+  assert.equal(first.statusCode, 200);
+
+  const second = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123' }), second);
+
+  assert.equal(second.statusCode, 429);
+  assert.equal(second.body.error, 'quota_exceeded');
+  assert.equal(second.body.quota.used, 1);
+  assert.equal(second.body.quota.limit, 1);
+});
+
+test('契約者: Anthropicがエラーを返したら回数を戻す(消費しない)', async () => {
+  wirePaidCustomer(EMAIL, { searchLimit: 20 });
+  stubAnthropicError(500);
+
+  const res = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123' }), res);
+
+  assert.equal(res.statusCode, 500);
+
+  // 回数が戻っていることを、同じ枠で成功するかどうかで確認する。
+  stubAnthropicOk();
+  const retry = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123' }), retry);
+  assert.equal(retry.statusCode, 200);
+  assert.equal(retry.body.quota.used, 1, '失敗分は消費されていないはず');
+});
+
+test('入力検証: 型番も写真も無ければ400で、回数は確保しない', async () => {
+  wirePaidCustomer(EMAIL, { searchLimit: 20 });
+
+  const res = fakeRes();
+  await handler(authReq(EMAIL, {}), res);
+
+  assert.equal(res.statusCode, 400);
+  // 回数が確保されていなければ、次の正常なリクエストはused:1から始まる。
+  const next = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123' }), next);
+  assert.equal(next.body.quota.used, 1);
+});
+
+// ===== 無料お試し =====
+
+async function setupConfirmedTrial(email) {
+  await createPendingTrial(email);
+  await confirmTrial(email);
+}
+
+test('trial: 成功時は200・quota.plan:trialが返り、個人の枠が1消費される', async () => {
+  await setupConfirmedTrial(TRIAL_EMAIL);
+
+  const res = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.quota.plan, 'trial');
+  assert.equal(res.body.quota.used, 1);
+  assert.equal(res.body.quota.limit, 5);
+  assert.deepEqual(fakeStripe.__getCallLog(), [], 'トライアル確定者はStripeに一切問い合わせないはず');
+});
+
+test('trial: 個人の上限(5回)に達すると429・trial_limit_exceededになる', async () => {
+  await setupConfirmedTrial(TRIAL_EMAIL);
+
+  for (let i = 1; i <= 5; i++) {
+    const res = fakeRes();
+    await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), res);
+    assert.equal(res.statusCode, 200, `${i}回目は成功するはず`);
+  }
+
+  const sixth = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), sixth);
+
+  assert.equal(sixth.statusCode, 429);
+  assert.equal(sixth.body.error, 'trial_limit_exceeded');
+  assert.equal(sixth.body.quota.used, 5);
+  assert.equal(sixth.body.quota.remaining, 0);
+});
+
+test('trial: 5回目の成功でexhaustedイベントが記録される', async () => {
+  await setupConfirmedTrial(TRIAL_EMAIL);
+
+  for (let i = 1; i <= 4; i++) {
+    const res = fakeRes();
+    await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(await redis.hget(redisKey('trial', 'counted', TRIAL_EMAIL), 'exhausted'), null, `${i}回目ではまだ記録されないはず`);
+  }
+
+  const fifth = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), fifth);
+  assert.equal(fifth.statusCode, 200);
+  assert.equal(await redis.hget(redisKey('trial', 'counted', TRIAL_EMAIL), 'exhausted'), '1');
+  assert.equal(await redis.hget(redisKey('trial', 'counted', TRIAL_EMAIL), 'searched'), '1', 'searchedは初回のみ記録される');
+});
+
+test('trial: 全体の1日上限に達すると429・trial_daily_limit_exceededになり、個人の回数は減らない', async () => {
+  process.env.TRIAL_DAILY_SEARCH_LIMIT = '1';
+  await setupConfirmedTrial(TRIAL_EMAIL);
+  const other = 'analyze-trial-other@example.com';
+  await setupConfirmedTrial(other);
+
+  const first = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), first);
+  assert.equal(first.statusCode, 200, '1件目(全体1/1)は許可される');
+
+  const second = fakeRes();
+  await handler(authReq(other, { modelNum: 'ABC-123' }), second);
+
+  assert.equal(second.statusCode, 429);
+  assert.equal(second.body.error, 'trial_daily_limit_exceeded');
+  assert.equal(second.body.quota.used, 0, '全体の上限で拒否された人の個人の回数は減らない(そもそも増えない)');
+
+  delete process.env.TRIAL_DAILY_SEARCH_LIMIT;
+});
+
+test('trial: Anthropicがエラーを返したら回数を戻す(消費しない)', async () => {
+  await setupConfirmedTrial(TRIAL_EMAIL);
+  stubAnthropicError(500);
+
+  const res = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), res);
+  assert.equal(res.statusCode, 500);
+
+  stubAnthropicOk();
+  const retry = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), retry);
+  assert.equal(retry.statusCode, 200);
+  assert.equal(retry.body.quota.used, 1, '失敗分は消費されていないはず');
+});
+
+test('trial: 回数を確認できない(Redis障害)ときは503・trial_quota_unavailableで止める', async () => {
+  await setupConfirmedTrial(TRIAL_EMAIL);
+  __makeIncrFail(redisKey('trial', 'quota', 'search', TRIAL_EMAIL));
+
+  const res = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), res);
+
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.body.error, 'trial_quota_unavailable');
+});
+
+test('trial: 入力検証で400の場合は回数を確保しない', async () => {
+  await setupConfirmedTrial(TRIAL_EMAIL);
+
+  const res = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, {}), res);
+  assert.equal(res.statusCode, 400);
+
+  const next = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), next);
+  assert.equal(next.body.quota.used, 1);
+});
