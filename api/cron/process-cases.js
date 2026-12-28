@@ -62,7 +62,7 @@ import { assignMemberNoIfMissing, getMemberNo } from '../../lib/memberNo';
 import { maybeSendWelcomeEmail, welcomeEmailSentKey } from '../../lib/welcomeEmail';
 import { CONTRACT_STATUS_ACTIVE_KEY, reconcileActiveSet } from '../../lib/contractStats';
 import { runWeeklyStatsEmail } from '../../lib/statsWeeklyEmail';
-import { TRIAL_INDEX_KEY } from '../../lib/trial';
+import { TRIAL_INDEX_KEY, TRIAL_RETENTION_DAYS, isConfirmedTrialUser } from '../../lib/trial';
 import { convertTrialIfEligible } from '../../lib/trialStats';
 
 export default async function handler(req, res) {
@@ -133,32 +133,46 @@ export default async function handler(req, res) {
   for (const [email, caseIds] of byOwner) {
     let retentionDays;
     try {
-      const { limits, degraded, status, lastPlanLimits } = await getSubscriptionStateCached(email);
-      if (degraded) {
-        // Stripeに聞けなかっただけで、本当に無制限とは限らない。ここで既定値(-1)を
-        // 焼き込むと「二度とアーカイブされない案件」が恒久的に残るため、ステータス
-        // 変更ごと見送って次回のcronに回す（案件は開いたままなので実害はない）。
-        console.warn(
-          `[cron/process-cases] ${email} のプランを取得できなかったため、` +
-            `自動失注を見送りました（対象 ${caseIds.length} 件）。次回のcronで再試行します。`
-        );
-        results.deferred.push(...caseIds);
-        continue;
-      }
-
-      // 解約済み/顧客なしのときだけ、ライトプランの予備値を(1回だけ)取得しておく。
-      // 有効な契約者・支払い遅延中・管理者はresolveAutoLoseRetentionDays()内で
-      // state.limits.retentionDaysをそのまま使うため、ここには来ない。
-      if (status === OWNER_STATUS.CANCELED || status === OWNER_STATUS.NO_CUSTOMER) {
-        if (lightRetentionDaysFallback === null) {
-          lightRetentionDaysFallback = await getLightPlanRetentionDaysFallback();
+      // 【お試し中はgetSubscriptionStateCached()を呼ばない(工程11)】お試しユーザーは
+      // Stripe顧客を持たないため、呼べば必ずNO_CUSTOMER(active:false)として1時間の
+      // サブスク状態キャッシュ(subcheck:*)に書き込んでしまう。このキャッシュは
+      // api/_auth.jsのauthenticate()等、ログイン後の通常リクエストとも共有している
+      // ため、ここでキャッシュした直後に契約(convert)されると、最大1時間その
+      // 事実が反映されず「契約なし」のまま扱われてしまう。お試しの保持期間は
+      // Stripeの契約内容に関係なく固定(lib/trial.jsのTRIAL_RETENTION_DAYS=30日)
+      // なので、そもそも問い合わせる必要が無い。
+      if (await isConfirmedTrialUser(email)) {
+        retentionDays = TRIAL_RETENTION_DAYS;
+        // 以降の判定(degraded・CANCELED/NO_CUSTOMER等)は不要。下の共通の更新ループへ
+        // そのまま進む(非お試しの経路と同じ、重複したcase更新コードは書かない)。
+      } else {
+        const { limits, degraded, status, lastPlanLimits } = await getSubscriptionStateCached(email);
+        if (degraded) {
+          // Stripeに聞けなかっただけで、本当に無制限とは限らない。ここで既定値(-1)を
+          // 焼き込むと「二度とアーカイブされない案件」が恒久的に残るため、ステータス
+          // 変更ごと見送って次回のcronに回す（案件は開いたままなので実害はない）。
+          console.warn(
+            `[cron/process-cases] ${email} のプランを取得できなかったため、` +
+              `自動失注を見送りました（対象 ${caseIds.length} 件）。次回のcronで再試行します。`
+          );
+          results.deferred.push(...caseIds);
+          continue;
         }
-      }
 
-      retentionDays = await resolveAutoLoseRetentionDays(
-        { status, limits, lastPlanLimits },
-        { fallbackRetentionDays: lightRetentionDaysFallback }
-      );
+        // 解約済み/顧客なしのときだけ、ライトプランの予備値を(1回だけ)取得しておく。
+        // 有効な契約者・支払い遅延中・管理者はresolveAutoLoseRetentionDays()内で
+        // state.limits.retentionDaysをそのまま使うため、ここには来ない。
+        if (status === OWNER_STATUS.CANCELED || status === OWNER_STATUS.NO_CUSTOMER) {
+          if (lightRetentionDaysFallback === null) {
+            lightRetentionDaysFallback = await getLightPlanRetentionDaysFallback();
+          }
+        }
+
+        retentionDays = await resolveAutoLoseRetentionDays(
+          { status, limits, lastPlanLimits },
+          { fallbackRetentionDays: lightRetentionDaysFallback }
+        );
+      }
     } catch (err) {
       console.error('[cron/process-cases] plan lookup failed', email, err);
       results.errors.push({ email, step: 'plan-lookup', message: err.message });
