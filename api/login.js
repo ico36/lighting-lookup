@@ -14,6 +14,7 @@ import { finalizeSessionLogin } from './_auth';
 import { getSubscriptionStateCached } from '../lib/subscription';
 import { getPasswordRecord } from '../lib/passwordStore';
 import { verifyPassword } from '../lib/password';
+import { TRIAL_PLAN_LIMITS, isConfirmedTrialUser } from '../lib/trial';
 
 // 15分間に5回失敗したIP/メールアドレスをロックする。ky-form(lib/loginRateLimit.js)と
 // 同じ値。ロック判定はbcryptの照合より前に行い、ロック中は正しいパスワードでも
@@ -75,19 +76,34 @@ export default async function handler(req, res) {
   // (同一IPを複数アカウントが共有し得るため、ky-formのresetLoginAttempts()と同じ)。
   await resetLoginAttempts(emailLockKey);
 
-  // 契約の再確認。旧OTP方式のverify-otpと同じ、getSubscriptionStateCached()による
-  // 再チェック(短TTLのRedisキャッシュ経由。リクエストごとにStripeへ生で問い合わせない)。
-  const { active, limits, period, campaign } = await getSubscriptionStateCached(normalizedEmail);
-  if (!active) {
-    return res.status(401).json({
-      code: 'SUBSCRIPTION_INACTIVE',
-      error: 'ご契約が確認できませんでした。お申し込み状況をご確認ください',
-    });
+  // 無料お試し確定者は、Stripeの契約確認(getSubscriptionStateCached)より先に
+  // 判定する。お試しはStripe顧客を持たないため、後続のチェックに進むと
+  // 必ずSUBSCRIPTION_INACTIVEになってしまう(2日目以降の通常ログインが
+  // できなくなる)。この判定自体が失敗した場合は通常のStripe経路にフォール
+  // バックする(isConfirmedTrialUser()参照)。
+  let limits;
+  let period;
+  let campaign;
+  if (await isConfirmedTrialUser(normalizedEmail)) {
+    limits = TRIAL_PLAN_LIMITS;
+    period = null;
+    campaign = null;
+  } else {
+    // 契約の再確認。旧OTP方式のverify-otpと同じ、getSubscriptionStateCached()による
+    // 再チェック(短TTLのRedisキャッシュ経由。リクエストごとにStripeへ生で問い合わせない)。
+    const state = await getSubscriptionStateCached(normalizedEmail);
+    if (!state.active) {
+      return res.status(401).json({
+        code: 'SUBSCRIPTION_INACTIVE',
+        error: 'ご契約が確認できませんでした。お申し込み状況をご確認ください',
+      });
+    }
+    ({ limits, period, campaign } = state);
   }
 
   // 契約確認後の共通処理(ADMIN_EMAILSバイパス・ToS同意の自動検出・会員番号採番・
   // セッショントークン発行)はapi/_auth.jsのfinalizeSessionLogin()に集約してある
   // (api/reset-password.js・api/webauthn/login-verify.jsと共有)。
-  const { admin, token, quota } = await finalizeSessionLogin(normalizedEmail, { limits, period, campaign });
-  return res.status(200).json({ success: true, admin, token, quota });
+  const { admin, token, quota, trial } = await finalizeSessionLogin(normalizedEmail, { limits, period, campaign });
+  return res.status(200).json({ success: true, admin, token, quota, trial });
 }

@@ -41,6 +41,7 @@ import {
 } from '../../lib/passkeyStore';
 import { getSubscriptionStateCached } from '../../lib/subscription';
 import { finalizeSessionLogin } from '../_auth';
+import { TRIAL_PLAN_LIMITS, isConfirmedTrialUser } from '../../lib/trial';
 
 // login-options.jsと同じ考え方のIP単位の緩い制限(推測を防ぐためではなく、
 // 未認証エンドポイントへの連打を抑えるためのもの)。
@@ -140,16 +141,28 @@ export default async function handler(req, res) {
 
   await updatePasskeyUsage(email, credentialID, verification.authenticationInfo.newCounter);
 
-  // 契約の再確認。パスワードログイン(api/login.js)と同じ、getSubscriptionStateCached()
-  // による再チェック。
-  const { active, limits, period, campaign } = await getSubscriptionStateCached(email);
-  if (!active) {
-    return res.status(401).json({
-      code: 'SUBSCRIPTION_INACTIVE',
-      error: 'ご契約が確認できませんでした。お申し込み状況をご確認ください',
-    });
+  // 無料お試し確定者は、Stripeの契約確認(getSubscriptionStateCached)より先に
+  // 判定する(api/login.jsと同じ理由。お試しはStripe顧客を持たないため)。
+  let limits;
+  let period;
+  let campaign;
+  if (await isConfirmedTrialUser(email)) {
+    limits = TRIAL_PLAN_LIMITS;
+    period = null;
+    campaign = null;
+  } else {
+    // 契約の再確認。パスワードログイン(api/login.js)と同じ、getSubscriptionStateCached()
+    // による再チェック。
+    const state = await getSubscriptionStateCached(email);
+    if (!state.active) {
+      return res.status(401).json({
+        code: 'SUBSCRIPTION_INACTIVE',
+        error: 'ご契約が確認できませんでした。お申し込み状況をご確認ください',
+      });
+    }
+    ({ limits, period, campaign } = state);
   }
 
-  const { admin, token, quota } = await finalizeSessionLogin(email, { limits, period, campaign });
-  return res.status(200).json({ success: true, admin, token, quota });
+  const { admin, token, quota, trial } = await finalizeSessionLogin(email, { limits, period, campaign });
+  return res.status(200).json({ success: true, admin, token, quota, trial });
 }

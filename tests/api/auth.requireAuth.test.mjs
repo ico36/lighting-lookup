@@ -17,11 +17,12 @@ import { test, beforeEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
-import { requireAuth } from '../../api/_auth.js';
+import { requireAuth, requireAuthWithPlan } from '../../api/_auth.js';
 import * as fakeStripe from '../support/fakes/stripe.mjs';
-import { __resetFakeRedis } from '../support/fakes/redis.mjs';
+import { __resetFakeRedis, __makeGetFail, redisKey } from '../support/fakes/redis.mjs';
 import { fakeReq, fakeRes } from '../support/fakeHttp.mjs';
 import { setPasswordRecord, getPasswordRecord } from '../../lib/passwordStore.js';
+import { createPendingTrial, confirmTrial } from '../../lib/trial.js';
 
 const EMAIL = 'auth-test@example.com';
 const SESSION_SECRET = 'test-session-secret';
@@ -135,4 +136,88 @@ test('新形式トークンは、issuedAtがpassword:{email}.updatedAtと同時�
   const afterEmail = await requireAuth(reqWithToken(tokenIssuedAfterChange), afterRes);
   assert.equal(afterEmail, EMAIL);
   assert.equal(afterRes.statusCode, null);
+});
+
+// ===== 無料お試し確定者(trial:{email}.status === 'confirmed') =====
+
+test('trial確定者: Stripeに問い合わせずrequireAuthが通る', async () => {
+  await createPendingTrial(EMAIL);
+  await confirmTrial(EMAIL);
+  await setPasswordRecord(EMAIL, 'dummy-hash');
+
+  const res = fakeRes();
+  const email = await requireAuth(reqWithToken(makeToken(EMAIL)), res);
+
+  assert.equal(email, EMAIL);
+  assert.equal(res.statusCode, null);
+  assert.deepEqual(fakeStripe.__getCallLog(), [], 'Stripeへ一切問い合わせないはず');
+});
+
+test('trial確定者: requireAuthWithPlanはTRIAL_PLAN_LIMITS・period:nullを返す', async () => {
+  await createPendingTrial(EMAIL);
+  await confirmTrial(EMAIL);
+
+  const res = fakeRes();
+  const auth = await requireAuthWithPlan(reqWithToken(makeToken(EMAIL)), res);
+
+  assert.equal(auth.email, EMAIL);
+  assert.equal(auth.limits.plan, 'trial');
+  assert.equal(auth.limits.searchLimit, 5);
+  assert.equal(auth.limits.caseLimit, 5);
+  assert.equal(auth.limits.retentionDays, 30);
+  assert.equal(auth.period, null);
+  assert.equal(auth.campaign, null);
+});
+
+test('trial確定者: 新形式トークンでも、パスワード変更後の無効化チェックは変わらず効く', async () => {
+  await createPendingTrial(EMAIL);
+  await confirmTrial(EMAIL);
+  await setPasswordRecord(EMAIL, 'dummy-hash');
+  const { updatedAt } = await getPasswordRecord(EMAIL);
+
+  const tokenIssuedBeforeChange = makeNewFormatToken(EMAIL, updatedAt - 1000);
+  const res = fakeRes();
+  const email = await requireAuth(reqWithToken(tokenIssuedBeforeChange), res);
+
+  assert.equal(email, null);
+  assert.equal(res.statusCode, 401);
+});
+
+test('pendingのまま(未確定)のトライアルは通常のStripe経路に進み、契約が無ければ401になる(決定事項1)', async () => {
+  await createPendingTrial(EMAIL);
+  // confirmTrial()を呼んでいないのでstatusはpendingのまま。
+  fakeStripe.__setHandler('customers.list', async () => ({ data: [] }));
+
+  const res = fakeRes();
+  const email = await requireAuth(reqWithToken(makeToken(EMAIL)), res);
+
+  assert.equal(email, null);
+  assert.equal(res.statusCode, 401);
+});
+
+test('convertedになったトライアルは通常のStripe経路に進む(有効な契約があればrequireAuthが通る)', async () => {
+  await createPendingTrial(EMAIL);
+  await confirmTrial(EMAIL);
+  const { markTrialConverted } = await import('../../lib/trial.js');
+  await markTrialConverted(EMAIL);
+  // 既定のfakeStripeはactiveな契約を返す(beforeEachでPrice ID環境変数を設定済み)。
+
+  const res = fakeRes();
+  const email = await requireAuth(reqWithToken(makeToken(EMAIL)), res);
+
+  assert.equal(email, EMAIL);
+  assert.equal(res.statusCode, null);
+  assert.ok(fakeStripe.__getCallLog().length > 0, 'convertedはtrial特別扱いせず通常どおりStripeに問い合わせるはず');
+});
+
+test('trial:{email}の読み取りに失敗しても、契約者はいつもどおりの経路でログインできる(決定事項D)', async () => {
+  __makeGetFail(redisKey('trial', EMAIL));
+
+  const res = fakeRes();
+  const email = await requireAuth(reqWithToken(makeToken(EMAIL)), res);
+
+  // 既定のfakeStripeはactiveな契約を返すため、trialの読み取りに失敗しても
+  // 通常のStripe経路にフォールバックしてログインできる。
+  assert.equal(email, EMAIL);
+  assert.equal(res.statusCode, null);
 });

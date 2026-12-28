@@ -17,6 +17,7 @@ import { __resetFakeRedis } from '../support/fakes/redis.mjs';
 import { fakeReq, fakeRes } from '../support/fakeHttp.mjs';
 import { hashPassword } from '../../lib/password.js';
 import { setPasswordRecord } from '../../lib/passwordStore.js';
+import { createPendingTrial, confirmTrial } from '../../lib/trial.js';
 
 const EMAIL = 'login-test@example.com';
 const ADMIN_EMAIL = 'admin@example.com';
@@ -150,4 +151,37 @@ test('ADMIN_EMAILSはStripeへの契約照会をスキップして成功する(a
   // getSubscriptionStateCached()がisAdminEmail()で即返しているため、
   // Stripeへの照会(customers.list等)が一切発生していないはず。
   assert.deepEqual(fakeStripe.__getCallLog(), []);
+});
+
+// ===== 無料お試し確定者(2日目以降の通常ログイン) =====
+
+const TRIAL_EMAIL = 'trial-login-test@example.com';
+
+test('trial確定者: 2日目以降もパスワードで通常どおりログインできる(Stripeには問い合わせない)', async () => {
+  await createPendingTrial(TRIAL_EMAIL);
+  await confirmTrial(TRIAL_EMAIL);
+  await setPasswordRecord(TRIAL_EMAIL, await hashPassword(PASSWORD));
+
+  const res = fakeRes();
+  await handler(req({ email: TRIAL_EMAIL, password: PASSWORD }), res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.success, true);
+  assert.equal(res.body.admin, false);
+  assert.equal(res.body.trial, true);
+  assert.equal(res.body.quota.plan, 'trial');
+  assert.equal(typeof res.body.token, 'string');
+  assert.deepEqual(fakeStripe.__getCallLog(), [], 'Stripeへは一切問い合わせないはず');
+});
+
+test('pendingのまま(未確定)のトライアルは、通常どおりSUBSCRIPTION_INACTIVEになる', async () => {
+  await createPendingTrial(TRIAL_EMAIL);
+  await setPasswordRecord(TRIAL_EMAIL, await hashPassword(PASSWORD));
+  fakeStripe.__setHandler('customers.list', async () => ({ data: [] }));
+
+  const res = fakeRes();
+  await handler(req({ email: TRIAL_EMAIL, password: PASSWORD }), res);
+
+  assert.equal(res.statusCode, 401);
+  assert.equal(res.body.code, 'SUBSCRIPTION_INACTIVE');
 });

@@ -40,7 +40,15 @@ function getZset(key) {
   return zsets.get(key);
 }
 
+let getFailureKeys = new Set();
+
+// lib/trial.jsのisConfirmedTrialUser()の「読み取り自体が失敗した場合は通常の
+// Stripe経路にフォールバックする」を検証するためのテスト専用フック。
+// __makeDelFail()と同じ方式。
 async function get(key) {
+  if (getFailureKeys.has(key)) {
+    throw new Error(`[fake redis] get(${key}) failure injected for test`);
+  }
   return strings.has(key) ? strings.get(key) : null;
 }
 
@@ -327,6 +335,7 @@ export function __resetFakeRedis() {
   ttls.clear();
   delFailureKeys.clear();
   incrFailureKeys.clear();
+  getFailureKeys.clear();
 }
 
 /** 指定したキーを含むdel()呼び出しを例外にする(テスト専用)。__resetFakeRedis()でクリアされる。 */
@@ -337,6 +346,11 @@ export function __makeDelFail(key) {
 /** 指定したキーへのincr()呼び出しを例外にする(テスト専用)。__resetFakeRedis()でクリアされる。 */
 export function __makeIncrFail(key) {
   incrFailureKeys.add(key);
+}
+
+/** 指定したキーへのget()呼び出しを例外にする(テスト専用)。__resetFakeRedis()でクリアされる。 */
+export function __makeGetFail(key) {
+  getFailureKeys.add(key);
 }
 
 // 「TTL経過後」を模すテスト専用ヘルパー。実タイマーを待たず、該当キーを即座に

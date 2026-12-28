@@ -10,6 +10,8 @@ import { isAdminEmail } from '../lib/adminEmails';
 import { getTosConsent, isTosConsentCurrent, detectAndRecordCheckoutConsent } from '../lib/legalConsent';
 import { assignMemberNoIfMissing, hasMemberNo } from '../lib/memberNo';
 import { readQuota } from '../lib/quota';
+import { TRIAL_PLAN_LIMITS, isConfirmedTrialUser } from '../lib/trial';
+import { buildTrialQuotaResponse } from '../lib/trialQuota';
 
 const SESSION_DURATION_SECONDS = 60 * 60 * 24 * 30; // セッション有効期間: 30日
 
@@ -112,6 +114,13 @@ export function verifySessionToken(token) {
  * 即返す)。以前はここでも isAdminEmail() で早期リターンしていたが、同じ判定が
  * 2箇所にあると片方だけ直したときに管理者が締め出されるため、判定は
  * lib/subscription.js の1箇所だけに寄せている。
+ *
+ * 無料お試し確定者(trial:{email}.status === 'confirmed')も、Stripeの契約確認
+ * (getSubscriptionStateCached)より先に判定する(api/login.js・
+ * api/webauthn/login-verify.jsも同様)。お試しはStripe顧客を持たないため、
+ * 後続のgetSubscriptionStateCached()を呼ぶと必ずactive:falseになってしまう。
+ * この判定自体が失敗した場合(Redis障害等)はトライアル扱いにせず、通常の
+ * Stripe経路にフォールバックする(isConfirmedTrialUser()参照)。
  */
 async function authenticate(req, res) {
   const authHeader = req.headers['authorization'] || '';
@@ -147,6 +156,10 @@ async function authenticate(req, res) {
       res.status(401).json({ error: '認証エラーが発生しました' });
       return null;
     }
+  }
+
+  if (await isConfirmedTrialUser(email)) {
+    return { email, limits: TRIAL_PLAN_LIMITS, period: null, campaign: null };
   }
 
   const { active, limits, period, campaign } = await getSubscriptionStateCached(email);
@@ -226,20 +239,31 @@ export async function requireAuthWithPlan(req, res) {
  * 呼び出し側は、事前にgetSubscriptionStateCached()で契約が有効であることを
  * 確認済みであることが前提(ここでは契約状態を再確認しない。呼び出しのたびに
  * 重複してStripe/Redisへ問い合わせないため)。
+ *
+ * 【無料お試し確定者(limits.plan === 'trial')】呼び出し側(api/login.js・
+ * api/webauthn/login-verify.js)がisConfirmedTrialUser()で判定し、TRIAL_PLAN_LIMITS・
+ * period:null・campaign:nullを渡してくる前提。Stripe顧客を持たないため、
+ * ToS同意の自動検出(Stripe Checkoutのconsent_collectionを見る)・会員番号採番は
+ * 管理者と同じ理由でどちらもスキップする(ToS同意は既存の#tos-gate/
+ * source:'gate'の手動確認フローに任せる)。回数はreadQuota()(period:nullを
+ * 「カウントしない=無制限」として扱ってしまう)ではなくbuildTrialQuotaResponse()
+ * (lib/trialQuota.js)を使う。
  */
 export async function finalizeSessionLogin(email, { limits, period, campaign }) {
-  const admin = isAdminEmail(email);
+  const trial = limits?.plan === 'trial';
+  const admin = !trial && isAdminEmail(email);
 
   // Checkoutのconsent_collectionで既に同意済みなら、ログイン後の確認ゲートを
   // 二重に出さないようここで検出・記録しておく。失敗してもログイン自体は継続する
   // (detectAndRecordCheckoutConsent()内で吸収済み)。
-  if (!admin && !isTosConsentCurrent(await getTosConsent(email))) {
+  if (!admin && !trial && !isTosConsentCurrent(await getTosConsent(email))) {
     await detectAndRecordCheckoutConsent(email);
   }
 
   // 会員番号の採番フォールバック。Webhookが届かなかった場合用の保険。
-  // 管理者はStripe顧客を持たないため対象外。失敗してもログイン自体は継続する。
-  if (!admin) {
+  // 管理者・トライアルはどちらもStripe顧客を持たないため対象外。
+  // 失敗してもログイン自体は継続する。
+  if (!admin && !trial) {
     try {
       if (!(await hasMemberNo(email))) {
         await assignMemberNoIfMissing(email);
@@ -250,6 +274,6 @@ export async function finalizeSessionLogin(email, { limits, period, campaign }) 
   }
 
   const token = createSessionToken(email);
-  const quota = await readQuota({ email, limits, period, campaign });
-  return { admin, token, quota };
+  const quota = trial ? await buildTrialQuotaResponse(email) : await readQuota({ email, limits, period, campaign });
+  return { admin, token, quota, trial };
 }

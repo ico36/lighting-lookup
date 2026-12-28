@@ -36,7 +36,6 @@ import { hashPassword, isValidPassword, PASSWORD_MIN_LENGTH } from '../lib/passw
 import { setPasswordRecord } from '../lib/passwordStore';
 import { getClientIp } from '../lib/rateLimit';
 import {
-  TRIAL_PLAN_LIMITS,
   TRIAL_DEVICE_COOKIE_NAME,
   TRIAL_DEVICE_TTL_SECONDS,
   confirmTrial,
@@ -48,7 +47,7 @@ import {
   reserveTrialConfirmIp,
   releaseTrialConfirmIp,
 } from '../lib/trial';
-import { peekTrialQuota } from '../lib/trialQuota';
+import { buildTrialQuotaResponse } from '../lib/trialQuota';
 import { recordTrialStatsEvent } from '../lib/trialStats';
 
 // 期限切れ・使用済み・存在しないトークンのいずれも同じ応答にする(どちらが原因かを
@@ -233,22 +232,8 @@ async function handleConsumeTrial(req, res, peeked, rawToken, password) {
   await recordTrialStatsEvent(email, 'confirmed');
 
   const token2 = createSessionToken(email);
-  const quota = await peekTrialQuota(email);
-  return res.status(200).json({
-    success: true,
-    loggedIn: true,
-    admin: false,
-    trial: true,
-    token: token2,
-    quota: {
-      plan: TRIAL_PLAN_LIMITS.plan,
-      unlimited: false,
-      used: quota.search.used,
-      limit: quota.search.limit,
-      remaining: quota.search.remaining,
-      campaign: null,
-    },
-  });
+  const quota = await buildTrialQuotaResponse(email);
+  return res.status(200).json({ success: true, loggedIn: true, admin: false, trial: true, token: token2, quota });
 }
 
 async function handleConsume(req, res) {
