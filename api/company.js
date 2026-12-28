@@ -5,6 +5,7 @@
 import { requireAuthWithPlan } from './_auth';
 import { redis, redisKey } from '../lib/redis';
 import { readQuota } from '../lib/quota';
+import { buildTrialQuotaResponse } from '../lib/trialQuota';
 import { getTosConsent, isTosConsentCurrent, recordTosConsent, CURRENT_TOS_VERSION } from '../lib/legalConsent';
 import { PREFECTURES } from '../lib/prefectures';
 import { stripe, getActiveSubscriptionWithItem } from '../lib/subscription';
@@ -39,7 +40,15 @@ export default async function handler(req, res) {
     // 残り検索回数も一緒に返す。ログイン済みのまま画面を開き直した場合
     // (セッションは30日有効)は api/login.js を通らないため、ここで返さないと
     // 次に検索するまで「残り○回」を表示できない。カウントは増やさない読み取り専用。
-    const quota = await readQuota({ email, limits, period, campaign });
+    //
+    // 【お試し中はbuildTrialQuotaResponse()を使う】trialはperiod: nullのため、
+    // そのままreadQuota()に渡すと「請求期間なし=無制限」に倒れてしまい、画面を
+    // 開き直すたびに「残り○回」ではなく無制限として表示されてしまう
+    // (finalizeSessionLogin()・api/reset-password.jsの登録完了直後は正しく
+    // buildTrialQuotaResponse()を使っていたが、ここだけ漏れていた)。
+    const quota = limits.plan === 'trial'
+      ? await buildTrialQuotaResponse(email)
+      : await readQuota({ email, limits, period, campaign });
     // 規約同意の状態も一緒に返す。専用エンドポイントは作らず、ここに相乗りさせる方針
     // (当時はapi配下の12ファイル上限が理由で、api/login.jsと同じ事情だった。
     // 2026-11-01にProへ移行しこの上限は無くなったが、相乗りさせる構成はそのまま

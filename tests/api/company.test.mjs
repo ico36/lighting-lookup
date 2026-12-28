@@ -189,3 +189,41 @@ test('GET: 管理者はStripe顧客を持たないため、suggestedNameの取�
   assert.equal(res.body.suggestedName, null);
   assert.ok(!fakeStripe.__getCallLog().includes('customers.list'));
 });
+
+// 【工程13の実装中に発覚した不具合】trialはperiod: nullのため、そのまま
+// readQuota()に渡すと「請求期間なし=無制限」に倒れてしまい、ログイン直後以外
+// (画面を開き直した場合=このGET)では「残り○回」ではなく無制限として
+// 返ってしまっていた。finalizeSessionLogin()・api/reset-password.jsの登録完了
+// 直後は正しくbuildTrialQuotaResponse()を使っていたが、ここだけ漏れていた。
+
+test('GET: お試し中は無制限ではなく、残り回数(5回のうち未使用)が正しく返る', async () => {
+  __setAuth({ email: EMAIL, limits: { plan: 'trial', searchLimit: 5, caseLimit: 5, retentionDays: 30 }, period: null });
+
+  const req = fakeReq(undefined, { method: 'GET' });
+  const res = fakeRes();
+
+  await handler(req, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.quota.plan, 'trial');
+  assert.equal(res.body.quota.unlimited, false, '無制限として返ってはいけない');
+  assert.equal(res.body.quota.used, 0);
+  assert.equal(res.body.quota.limit, 5);
+  assert.equal(res.body.quota.remaining, 5);
+});
+
+test('GET: お試し中、検索を使った後に画面を開き直すと使用済み分が反映された残り回数が返る', async () => {
+  __setAuth({ email: EMAIL, limits: { plan: 'trial', searchLimit: 5, caseLimit: 5, retentionDays: 30 }, period: null });
+  const { reserveTrialSearch } = await import('../../lib/trialQuota.js');
+  await reserveTrialSearch(EMAIL);
+  await reserveTrialSearch(EMAIL);
+
+  const req = fakeReq(undefined, { method: 'GET' });
+  const res = fakeRes();
+
+  await handler(req, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.quota.used, 2);
+  assert.equal(res.body.quota.remaining, 3);
+});
