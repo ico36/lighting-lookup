@@ -7778,22 +7778,38 @@ async function doSearch() {
       const imagesToSend = uploadedImages.map(img => img.base64);
       const hadImages = imagesToSend.length > 0;
 
+      // この検索操作1回につき1つ生成し、通信が切れてfetchWithRetry()が再送しても
+      // 同じIDを使い続ける(同じbodyを使い回すため)。サーバー(api/analyze.js・
+      // lib/requestDedup.js)はこのIDをもとに、同じ検索を二重に数えない。
+      const requestId = crypto.randomUUID();
+      const body = JSON.stringify({ modelNum, note, images: imagesToSend, requestId });
+
       let response;
-      try {
-        response = await fetchWithRetry('/api/analyze', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            modelNum,
-            note,
-            images: imagesToSend
-          })
-        });
-      } catch {
-        // fetch自体が例外を投げた(通信が切れた等)。サーバーから応答を
-        // 受け取れていないため、回数が戻ったかどうかはここでは確認できない
-        // (「回数は減っていません」は出さない。SEARCH_FAILURE_MESSAGE_BASE参照)。
-        throw new Error(SEARCH_FAILURE_MESSAGE_BASE);
+      // サーバーが「処理中(202)」を返した場合、新たに検索をやり直すのではなく、
+      // 少し待って同じrequestId(同じbody)で確認し直す(lib/requestDedup.jsの
+      // in_progress待ちに対応する画面側)。待っても終わらない場合はこちらで
+      // 諦める(サーバー側のmaxDuration=60秒に対して十分な回数)。
+      const MAX_PROCESSING_CHECKS = 15;
+      for (let check = 0; ; check++) {
+        try {
+          response = await fetchWithRetry('/api/analyze', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body
+          });
+        } catch {
+          // fetch自体が例外を投げた(通信が切れた等)。サーバーから応答を
+          // 受け取れていないため、回数が戻ったかどうかはここでは確認できない
+          // (「回数は減っていません」は出さない。SEARCH_FAILURE_MESSAGE_BASE参照)。
+          throw new Error(SEARCH_FAILURE_MESSAGE_BASE);
+        }
+        if (response.status !== 202) break;
+        if (check >= MAX_PROCESSING_CHECKS) {
+          throw new Error(SEARCH_FAILURE_MESSAGE_BASE);
+        }
+        const loadingText = document.querySelector('.loading-text');
+        if (loadingText) loadingText.textContent = 'AIが後継器を調査中...';
+        await new Promise(r => setTimeout(r, 3000));
       }
 
       const data = await response.json();

@@ -135,6 +135,85 @@ test('契約者: Anthropicがエラーを返したら回数を戻す(消費し�
   assert.equal(retry.body.quota.used, 1, '失敗分は消費されていないはず');
 });
 
+// ===== 同じ検索操作の二重計上を防ぐ(requestId、2026-12-29発覚の不具合の修正) =====
+
+test('契約者: 同じrequestId・同じ内容で2回送っても、Anthropicは1回しか呼ばれず回数は1回しか消費されない', async () => {
+  wirePaidCustomer(EMAIL, { searchLimit: 20 });
+  let fetchCallCount = 0;
+  const data = { content: [{ type: 'text', text: '{}' }] };
+  globalThis.fetch = async () => {
+    fetchCallCount++;
+    return { ok: true, status: 200, json: async () => data };
+  };
+
+  const requestId = 'req-duplicate-1';
+  const first = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123', requestId }), first);
+  assert.equal(first.statusCode, 200);
+  assert.equal(first.body.quota.used, 1);
+
+  const second = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123', requestId }), second);
+  assert.equal(second.statusCode, 200);
+  assert.equal(second.body.quota.used, 1, '2回目は使い回しの結果が返るだけで、回数は増えないはず');
+  assert.deepEqual(second.body, first.body, '同じrequestIdなら同じレスポンスがそのまま返るはず');
+
+  assert.equal(fetchCallCount, 1, 'Anthropicの呼び出しは1回だけのはず');
+});
+
+test('trial: 同じrequestIdで2回送っても個人の回数は1回しか消費されない', async () => {
+  await setupConfirmedTrial(TRIAL_EMAIL);
+  const requestId = 'req-duplicate-trial-1';
+
+  const first = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123', requestId }), first);
+  assert.equal(first.statusCode, 200);
+  assert.equal(first.body.quota.used, 1);
+
+  const second = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123', requestId }), second);
+  assert.equal(second.statusCode, 200);
+  assert.equal(second.body.quota.used, 1, '2回目は回数が増えないはず');
+});
+
+test('契約者: 同じrequestIdで内容が異なる場合は409で拒否する(IDの使い回し防止)', async () => {
+  wirePaidCustomer(EMAIL, { searchLimit: 20 });
+  const requestId = 'req-duplicate-2';
+
+  const first = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123', requestId }), first);
+  assert.equal(first.statusCode, 200);
+
+  const second = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'XYZ-999', requestId }), second);
+  assert.equal(second.statusCode, 409);
+});
+
+test('契約者: requestIdを送らない場合は従来どおり動く(配信中の古いフロントとの互換性)', async () => {
+  wirePaidCustomer(EMAIL, { searchLimit: 20 });
+
+  const res = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123' }), res); // requestIdなし
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.quota.used, 1);
+});
+
+test('契約者: Anthropicがエラーを返して失敗した場合、同じrequestIdで再試行すると新規に処理し直せる(失敗時は記録を残さない)', async () => {
+  wirePaidCustomer(EMAIL, { searchLimit: 20 });
+  stubAnthropicError(500);
+  const requestId = 'req-retry-after-failure';
+
+  const first = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123', requestId }), first);
+  assert.equal(first.statusCode, 500);
+
+  stubAnthropicOk();
+  const retry = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123', requestId }), retry);
+  assert.equal(retry.statusCode, 200);
+  assert.equal(retry.body.quota.used, 1, '失敗分は消費されておらず、再試行で1回消費されるはず');
+});
+
 // ===== 応答が完結していない場合(2026-12-29発覚の不具合の修正) =====
 // response.ok(HTTP的には200)でも、stop_reasonがmax_tokens/pause_turn/refusalの
 // 場合やJSONが取り出せない場合は「使える結果ではない」として扱い、回数を戻す

@@ -10,6 +10,13 @@ import {
 import { recordTrialStatsEvent } from '../lib/trialStats';
 import { extractUsableResult, UnusableAnthropicResponseError } from '../lib/anthropicResult';
 import {
+  claimRequestSlot,
+  completeRequestSlot,
+  failRequestSlot,
+  isValidRequestId,
+  RequestIdMismatchError,
+} from '../lib/requestDedup';
+import {
   quotaExceededBody,
   trialIndividualLimitExceededBody,
   trialDailyLimitExceededBody,
@@ -38,6 +45,14 @@ async function buildSearchFailureBody({ isTrial, email, limits, period, campaign
     quotaReverted: true,
     ...(quota ? { quota } : {}),
   };
+}
+
+// requestIdでの重複排除(lib/requestDedup.js)の記録を片付ける。失敗した試行の
+// 記録を残すと、同じrequestIdでの次の試行(正当な再試行を含む)がin_progressの
+// ままの記録にぶつかって待たされ続けてしまうため、失敗時は必ず呼ぶこと。
+async function clearDedupOnFailure(validRequestId, email) {
+  if (!validRequestId) return;
+  await failRequestSlot({ kind: 'analyze', email, requestId: validRequestId });
 }
 
 // 型番テキスト・写真から後継器／互換品をWeb検索付きで調査するAPI
@@ -184,6 +199,8 @@ export default async function handler(req, res) {
   if (!auth) return; // requireAuthWithPlan内で既に401レスポンス済み
   const { email, limits, period, campaign } = auth;
   const isTrial = limits.plan === 'trial';
+  // try/catchの内側で代入する(宣言はouter catchからも参照できるようここに置く)。
+  let validRequestId = null;
 
   try {
     const { modelNum, note, images } = req.body || {};
@@ -234,6 +251,40 @@ export default async function handler(req, res) {
 
     const messages = buildMessages(trimmedModelNum, trimmedNote, imageList);
 
+    // --- 同じ検索操作の二重計上を防ぐ(requestId) ---
+    // 画面側(public/index.html)が検索ごとに生成するrequestIdを使い、通信切れの
+    // 自動再送や再接続確認で同じ検索が複数回届いても、Anthropic呼び出しと回数の
+    // 消費を1回に抑える(lib/requestDedup.js参照)。requestIdは任意(未送信・不正な
+    // 形式の場合は重複排除をスキップするだけで、従来どおり処理を進める。配信中の
+    // 古いフロントとの互換性のため)。
+    const requestId = req.body?.requestId;
+    validRequestId = isValidRequestId(requestId) ? requestId : null;
+    const dedupContentPayload = { modelNum: trimmedModelNum, note: trimmedNote, images: imageList };
+
+    if (validRequestId) {
+      let dedup;
+      try {
+        dedup = await claimRequestSlot({
+          kind: 'analyze',
+          email,
+          requestId: validRequestId,
+          contentPayload: dedupContentPayload,
+        });
+      } catch (err) {
+        if (err instanceof RequestIdMismatchError) {
+          return res.status(409).json({ error: 'requestIdが別の内容で使用されています' });
+        }
+        throw err;
+      }
+      if (dedup.action === 'use_cached') {
+        return res.status(200).json(dedup.responseBody);
+      }
+      if (dedup.action === 'still_processing') {
+        return res.status(202).json({ processing: true });
+      }
+      // dedup.action === 'proceed' のときだけ、この先の新規処理に進む。
+    }
+
     // --- 検索回数の枠を確保 ---
     // 入力検証をすべて通過した後、実際にAnthropicを呼ぶ直前に確保する。
     // 400で弾かれる入力（型番も写真も無い、画像が大きすぎる等）で回数を消費させないため。
@@ -249,11 +300,14 @@ export default async function handler(req, res) {
       } catch (err) {
         if (err instanceof TrialQuotaUnavailableError) {
           console.error(`[analyze] ${email} のお試し回数確認に失敗しました:`, err);
+          await clearDedupOnFailure(validRequestId, email);
           return res.status(503).json(trialQuotaUnavailableBody());
         }
+        await clearDedupOnFailure(validRequestId, email);
         throw err;
       }
       if (!reservation.allowed) {
+        await clearDedupOnFailure(validRequestId, email);
         if (reservation.reason === 'DAILY_LIMIT') {
           return res.status(429).json(await trialDailyLimitExceededBody(email));
         }
@@ -264,6 +318,7 @@ export default async function handler(req, res) {
       // buildQuota() を通るため、429だけ形が食い違うことがない）
       reservation = await reserveSearch({ email, limits, period });
       if (!reservation.allowed) {
+        await clearDedupOnFailure(validRequestId, email);
         return res.status(429).json(quotaExceededBody(reservation, limits, campaign));
       }
     }
@@ -311,6 +366,7 @@ export default async function handler(req, res) {
         } else {
           await releaseSearch({ email, period, counted: reservation.counted });
         }
+        await clearDedupOnFailure(validRequestId, email);
         return res.status(response.status).json({
           error: data.error?.message || 'API error',
           ...(await buildSearchFailureBody({ isTrial, email, limits, period, campaign })),
@@ -335,20 +391,33 @@ export default async function handler(req, res) {
         } else {
           await releaseSearch({ email, period, counted: reservation.counted });
         }
+        await clearDedupOnFailure(validRequestId, email);
         return res.status(502).json({
           error: 'incomplete_ai_response',
           ...(await buildSearchFailureBody({ isTrial, email, limits, period, campaign })),
         });
       }
 
+      let responseBody;
       if (isTrial) {
         await recordTrialStatsEvent(email, 'searched');
         if (reservation.used === reservation.limit) {
           await recordTrialStatsEvent(email, 'exhausted');
         }
-        return res.status(200).json({ ...data, quota: trialQuotaFromReservation(reservation) });
+        responseBody = { ...data, quota: trialQuotaFromReservation(reservation) };
+      } else {
+        responseBody = { ...data, quota: quotaFromReservation(reservation, limits, campaign) };
       }
-      return res.status(200).json({ ...data, quota: quotaFromReservation(reservation, limits, campaign) });
+      if (validRequestId) {
+        await completeRequestSlot({
+          kind: 'analyze',
+          email,
+          requestId: validRequestId,
+          contentPayload: dedupContentPayload,
+          responseBody,
+        });
+      }
+      return res.status(200).json(responseBody);
     } catch (err) {
       // Anthropicへの接続失敗・レスポンスのJSON解析失敗・上記タイムアウトによる
       // AbortError(err.name === 'AbortError')など。確保した枠を戻してから
@@ -358,6 +427,7 @@ export default async function handler(req, res) {
       } else {
         await releaseSearch({ email, period, counted: reservation.counted });
       }
+      await clearDedupOnFailure(validRequestId, email);
       throw err;
     } finally {
       // fetch()が正常に終わった場合もタイムアウトを解除する（放置しても実害は

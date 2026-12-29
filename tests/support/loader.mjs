@@ -164,6 +164,10 @@ const LIB_TRIAL_QUOTA_JS = path.join(REPO_ROOT, 'lib', 'trialQuota.js');
 // 同じフェイクへ。`./trial`(getTrialRecord)・`./dateMath`は本物を読み込む。
 const LIB_TRIAL_STATS_JS = path.join(REPO_ROOT, 'lib', 'trialStats.js');
 
+// lib/requestDedup.js が読む `./redis`(reqDedup:*の読み書き。同じ検索操作の
+// 二重計上防止)も同じフェイクへ。lib/requestDedup.js自体は本物のまま読み込む。
+const LIB_REQUEST_DEDUP_JS = path.join(REPO_ROOT, 'lib', 'requestDedup.js');
+
 // api/webauthn/register-options.js・register-verify.js・passkeys.js・prompt.js が
 // 読む `../_auth` をフェイクへ。これらはapi/company.js・api/cases/*と同じ考え方
 // (「誰でログイン中か」はテスト側が直接差し込みたい設定であり、本題のパスキー
@@ -258,7 +262,8 @@ export async function resolve(specifier, context, nextResolve) {
       parentPath === LIB_PASSKEY_PROMPT_JS ||
       parentPath === LIB_TRIAL_JS ||
       parentPath === LIB_TRIAL_QUOTA_JS ||
-      parentPath === LIB_TRIAL_STATS_JS
+      parentPath === LIB_TRIAL_STATS_JS ||
+      parentPath === LIB_REQUEST_DEDUP_JS
     ) {
       return { url: new URL('redis.mjs', FAKES_DIR).href, shortCircuit: true };
     }
