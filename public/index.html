@@ -541,6 +541,7 @@
   }
   @keyframes spin { to { transform: rotate(360deg); } }
   .loading-text { color: var(--text2); font-size: 14px; }
+  .loading-elapsed { color: var(--text2); font-size: 12px; margin-top: 6px; }
 
   /* 残り検索回数の常時表示。通常はグレー、残り5回以下で警告色にする */
   .quota-status {
@@ -7727,6 +7728,36 @@ const SEARCH_FAILURE_MESSAGE_BASE = '検索に時間がかかり、結果を取�
 // (api/product-detail.jsのdetailFailureBody()参照)。
 const DETAIL_FAILURE_MESSAGE_BASE = '詳細情報の取得に時間がかかり、結果を取得できませんでした。もう一度お試しください。';
 
+// 検索中・詳細調査中に表示する「通常○〜○秒ほどかかります」の目安秒数。
+// 2026-12-29時点ではPreviewでの10件程度の計測結果に基づく値
+// (型番検索・写真検索で傾向が異なる場合は大きい方に寄せる)。実際の処理
+// (Web検索の回数・pause_turnの継続・やり直しの有無)によって変動するため、
+// 固定の「○○を確認中」といった段階表示はしない(経過秒数と目安だけを示す)。
+const SEARCH_ELAPSED_TIME_HINT = { lowSeconds: 20, highSeconds: 45 };
+const DETAIL_ELAPSED_TIME_HINT = { lowSeconds: 15, highSeconds: 35 };
+const ELAPSED_TIME_EXTENDED_TEXT = '詳しく調べています。もう少しお待ちください';
+
+/**
+ * 経過秒数と「通常○〜○秒ほどかかります」をtargetElに表示し続け、highSecondsを
+ * 超えたらELAPSED_TIME_EXTENDED_TEXTに切り替える。1秒ごとに更新するだけで、
+ * 実際の処理と対応しない段階表示(「○○を確認中」等)は一切出さない。
+ * 戻り値(停止関数)を呼ぶまで更新を続ける。targetElがnull(要素が無い)の場合は
+ * 何もしない(呼び出し側で存在チェックを省けるようにするため)。
+ */
+function startElapsedTimer(targetEl, { lowSeconds, highSeconds }) {
+  if (!targetEl) return () => {};
+  const startedAt = Date.now();
+  const update = () => {
+    const elapsedSeconds = Math.floor((Date.now() - startedAt) / 1000);
+    targetEl.textContent = elapsedSeconds > highSeconds
+      ? `${ELAPSED_TIME_EXTENDED_TEXT}（経過${elapsedSeconds}秒）`
+      : `経過${elapsedSeconds}秒・通常${lowSeconds}〜${highSeconds}秒ほどかかります`;
+  };
+  update();
+  const intervalId = setInterval(update, 1000);
+  return () => clearInterval(intervalId);
+}
+
 async function fetchWithRetry(url, options, maxRetries = 3) {
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
@@ -7766,10 +7797,13 @@ async function doSearch() {
       <div class="loading-wrap">
         <div class="spinner"></div>
         <div class="loading-text">AIが後継器を調査中...</div>
+        <div class="loading-elapsed"></div>
       </div>
     </div>
   `;
   resultContent.scrollIntoView({ behavior: 'smooth', block: 'center' });
+
+  const stopElapsedTimer = startElapsedTimer(resultContent.querySelector('.loading-elapsed'), SEARCH_ELAPSED_TIME_HINT);
 
   await withButtonGuard(btn, async () => {
     try {
@@ -7898,6 +7932,8 @@ async function doSearch() {
           </div>
         </div>
       `;
+    } finally {
+      stopElapsedTimer();
     }
   }, '判定中…');
 
@@ -8122,8 +8158,11 @@ async function openDetailModal(index) {
     <div class="modal-loading">
       <div class="spinner" style="margin:0 auto 14px;"></div>
       <div class="loading-text">仕様・市場価格を調査中...</div>
+      <div class="loading-elapsed"></div>
     </div>
   `;
+
+  const stopElapsedTimer = startElapsedTimer(bodyEl.querySelector('.loading-elapsed'), DETAIL_ELAPSED_TIME_HINT);
 
   try {
     let response;
@@ -8191,6 +8230,8 @@ async function openDetailModal(index) {
     bodyEl.innerHTML = `
       <div class="error-box">⚠️ ${escapeHtml(err.message) || '詳細情報の取得に失敗しました。もう一度お試しください。'}</div>
     `;
+  } finally {
+    stopElapsedTimer();
   }
 }
 
