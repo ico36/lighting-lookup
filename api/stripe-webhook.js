@@ -124,6 +124,25 @@ export async function handleSubscriptionEvent(event) {
     } catch (err) {
       console.error(`[stripe-webhook] ${email} のお試しから契約への切り替えに失敗しました:`, err);
     }
+
+    // 【顧客名の反映を遅らせた分をここで反映する】(2026-12の修正)。
+    // api/checkout.jsのhandleCreateCheckout()が、他製品(KYノート等)の契約が
+    // 生きている既存顧客に対しては支払い前に顧客名を書き換えず、社名を
+    // subscription.metadata.app_signup_company_nameに乗せておく設計(同ファイルの
+    // コメント参照)。照明サーチの有効な契約が確認できた(isActive)ここで初めて
+    // customer.name/metadataへ反映する。このsubscriptionにそのキーが無い
+    // (遅延対象ではなかった、または他製品側のイベント)場合は何もしない。
+    const pendingCompanyName = subscription?.metadata?.app_signup_company_name;
+    if (pendingCompanyName) {
+      try {
+        await stripe.customers.update(customerId, {
+          name: pendingCompanyName,
+          metadata: { signup_company_name: pendingCompanyName },
+        });
+      } catch (err) {
+        console.error(`[stripe-webhook] ${email} の顧客名反映(遅延分)に失敗しました:`, err);
+      }
+    }
   }
 }
 

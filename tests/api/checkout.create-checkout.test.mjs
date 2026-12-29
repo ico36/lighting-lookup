@@ -213,6 +213,94 @@ test('既存顧客が見つかる場合はcustomers.updateで社名をcustomer.n
   assert.equal(updated.metadata.signup_company_name, '既存工業');
 });
 
+// --- 既存顧客に他製品(KYノート等)の契約がある場合の顧客名反映の遅延(2026-12の修正) ---
+// 照明サーチの有効な契約は無い(409にならない)が、同じStripe顧客に他製品の
+// 有効/支払い遅延中の契約が生きている場合、支払い前・本人確認なしの時点では
+// customer.name/metadataを書き換えず、社名をsubscription_data.metadataへ乗せて
+// 決済完了後(api/stripe-webhook.js)に反映する。
+
+test('既存顧客にKYノート等、他製品の有効(active)なサブスクがある場合は、customers.updateを呼ばず反映を決済完了後に遅らせる', async () => {
+  fakeStripe.__setHandler('customers.list', async () => ({ data: [{ id: 'cus_existing' }] }));
+  fakeStripe.__setHandler('subscriptions.list', async () => ({
+    data: [{
+      id: 'sub_kynote',
+      customer: 'cus_existing',
+      status: 'active',
+      items: { data: [{ id: 'si_kynote', price: { id: 'price_kynote_test' } }] },
+    }],
+  }));
+
+  const res = await callCreateCheckout({ plan: 'light', companyName: 'KYノート契約中工業' });
+
+  assert.equal(res.statusCode, 200, `200を期待したが実際は ${res.statusCode}: ${JSON.stringify(res.body)}`);
+  assert.ok(!fakeStripe.__getCallLog().includes('customers.update'), '他製品が生きている間は書き換えないはず');
+  const params = parseSessionParams(res.body.url);
+  assert.equal(params.customer, 'cus_existing');
+  assert.equal(params.subscription_data.metadata.app_signup_company_name, 'KYノート契約中工業');
+});
+
+test('既存顧客に他製品の支払い遅延中(past_due)のサブスクがある場合も同様に遅らせる', async () => {
+  fakeStripe.__setHandler('customers.list', async () => ({ data: [{ id: 'cus_existing' }] }));
+  fakeStripe.__setHandler('subscriptions.list', async () => ({
+    data: [{
+      id: 'sub_kynote',
+      customer: 'cus_existing',
+      status: 'past_due',
+      items: { data: [{ id: 'si_kynote', price: { id: 'price_kynote_test' } }] },
+    }],
+  }));
+
+  const res = await callCreateCheckout({ plan: 'light', companyName: 'KYノート支払い遅延工業' });
+
+  assert.equal(res.statusCode, 200, `200を期待したが実際は ${res.statusCode}: ${JSON.stringify(res.body)}`);
+  assert.ok(!fakeStripe.__getCallLog().includes('customers.update'));
+  const params = parseSessionParams(res.body.url);
+  assert.equal(params.subscription_data.metadata.app_signup_company_name, 'KYノート支払い遅延工業');
+});
+
+test('既存顧客が他製品を解約済み(canceledのみ)の場合は、従来どおり即時にcustomers.updateで反映する', async () => {
+  fakeStripe.__setHandler('customers.list', async () => ({ data: [{ id: 'cus_existing' }] }));
+  fakeStripe.__setHandler('subscriptions.list', async () => ({
+    data: [{
+      id: 'sub_kynote_canceled',
+      customer: 'cus_existing',
+      status: 'canceled',
+      ended_at: Math.floor(Date.now() / 1000) - 60 * 60 * 24,
+      items: { data: [{ id: 'si_kynote', price: { id: 'price_kynote_test' } }] },
+    }],
+  }));
+
+  const res = await callCreateCheckout({ plan: 'light', companyName: '解約済みKY工業' });
+
+  assert.equal(res.statusCode, 200, `200を期待したが実際は ${res.statusCode}: ${JSON.stringify(res.body)}`);
+  assert.ok(fakeStripe.__getCallLog().includes('customers.update'), '生きている契約が無いので即時反映のはず');
+  const updated = fakeStripe.__peekCustomer('cus_existing');
+  assert.equal(updated.name, '解約済みKY工業');
+  const params = parseSessionParams(res.body.url);
+  assert.equal(params.subscription_data, undefined, 'キャンペーン非対象かつ遅延対象でもないのでsubscription_dataは付かない');
+});
+
+test('他製品の有効な契約がある既存顧客でも、回数2倍キャンペーン対象なら両方のmetadataが同時に乗る', async () => {
+  setCampaignWindow({ inside: true });
+  fakeStripe.__setHandler('customers.list', async () => ({ data: [{ id: 'cus_existing' }] }));
+  fakeStripe.__setHandler('subscriptions.list', async () => ({
+    data: [{
+      id: 'sub_kynote',
+      customer: 'cus_existing',
+      status: 'active',
+      items: { data: [{ id: 'si_kynote', price: { id: 'price_kynote_test' } }] },
+    }],
+  }));
+
+  const res = await callCreateCheckout({ plan: 'standard', companyName: '両方工業' });
+
+  assert.equal(res.statusCode, 200, `200を期待したが実際は ${res.statusCode}: ${JSON.stringify(res.body)}`);
+  assert.ok(!fakeStripe.__getCallLog().includes('customers.update'));
+  const params = parseSessionParams(res.body.url);
+  assert.equal(params.subscription_data.metadata.app_campaign_2x, 'true');
+  assert.equal(params.subscription_data.metadata.app_signup_company_name, '両方工業');
+});
+
 test('既存顧客に有効なサブスクがある場合は、customers.update/createのどちらも呼ばない(契約中の顧客には書き込まない)', async () => {
   // 既定(fakes/stripe.mjs)の customers.list / subscriptions.list がそのまま
   // 「顧客あり・有効なサブスクあり」を返す
