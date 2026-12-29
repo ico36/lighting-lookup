@@ -205,3 +205,61 @@ test('trial: 回数を確認できない(Redis障害)ときは503・trial_quota_
   assert.equal(res.statusCode, 503);
   assert.equal(res.body.error, 'trial_quota_unavailable');
 });
+
+// ===== 応答が完結していない場合(api/analyze.jsと同じ基準、2026-12-29発覚の不具合の修正) =====
+
+test('trial: stop_reasonがmax_tokensの場合は502で回数を戻す', async () => {
+  await setupConfirmedTrial(TRIAL_EMAIL);
+  stubAnthropicOk({ content: [{ type: 'text', text: '{"model":"A' }], stop_reason: 'max_tokens' });
+
+  const res = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { model: 'ABC-123' }), res);
+
+  assert.equal(res.statusCode, 502);
+  assert.equal(res.body.error, 'incomplete_ai_response');
+  assert.equal(res.body.quotaReverted, true);
+  assert.match(res.body.message, /回数は減っていません/);
+  assert.equal(res.body.quota.used, 0);
+
+  stubAnthropicOk();
+  const retry = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { model: 'ABC-123' }), retry);
+  assert.equal(retry.statusCode, 200);
+  assert.equal(retry.body.quota.used, 1, '失敗分は消費されていないはず');
+});
+
+test('trial: Anthropic呼び出しがタイムアウト(AbortError)した場合は504で回数を戻す(従来このファイルには無かった対策、2026-12-29発覚)', async () => {
+  await setupConfirmedTrial(TRIAL_EMAIL);
+  globalThis.fetch = async () => {
+    const err = new Error('The operation was aborted');
+    err.name = 'AbortError';
+    throw err;
+  };
+
+  const res = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { model: 'ABC-123' }), res);
+
+  assert.equal(res.statusCode, 504);
+  assert.equal(res.body.error, 'timeout');
+  assert.equal(res.body.quotaReverted, true);
+  assert.equal(res.body.quota.used, 0, 'タイムアウト時も回数が戻っているはず');
+
+  stubAnthropicOk();
+  const retry = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { model: 'ABC-123' }), retry);
+  assert.equal(retry.statusCode, 200);
+  assert.equal(retry.body.quota.used, 1, '失敗分は消費されていないはず');
+});
+
+test('契約者: stop_reasonがmax_tokensの場合も502になる(契約者はquota欄無しのmessageだけ)', async () => {
+  wirePaidCustomer(EMAIL);
+  stubAnthropicOk({ content: [{ type: 'text', text: '{"model":"A' }], stop_reason: 'max_tokens' });
+
+  const res = fakeRes();
+  await handler(authReq(EMAIL, { model: 'ABC-123' }), res);
+
+  assert.equal(res.statusCode, 502);
+  assert.equal(res.body.quota, undefined, '契約者は回数を数えないのでquota欄は付かない');
+  assert.match(res.body.message, /詳細情報の取得に時間がかかり/);
+  assert.doesNotMatch(res.body.message, /回数は減っていません/, '契約者には回数の概念が無いので「回数は減っていません」は付けない');
+});

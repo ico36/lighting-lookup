@@ -7723,6 +7723,9 @@ window.addEventListener('pagehide', stopCameraStream);
 // ことを確認できない場合の文言(確認できた場合はapi/analyze.jsが返すdata.message
 // を使う。「回数は減っていません」の有無の基準はapi/analyze.jsのコメント参照)。
 const SEARCH_FAILURE_MESSAGE_BASE = '検索に時間がかかり、結果を取得できませんでした。もう一度お試しください。';
+// 詳細調査(openDetailModal())版。考え方はSEARCH_FAILURE_MESSAGE_BASEと同じ
+// (api/product-detail.jsのdetailFailureBody()参照)。
+const DETAIL_FAILURE_MESSAGE_BASE = '詳細情報の取得に時間がかかり、結果を取得できませんでした。もう一度お試しください。';
 
 async function fetchWithRetry(url, options, maxRetries = 3) {
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -8123,15 +8126,22 @@ async function openDetailModal(index) {
   `;
 
   try {
-    const response = await authFetch('/api/product-detail', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        manufacturer: s.manufacturer,
-        model: s.model,
-        name: s.name
-      })
-    });
+    let response;
+    try {
+      response = await authFetch('/api/product-detail', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          manufacturer: s.manufacturer,
+          model: s.model,
+          name: s.name
+        })
+      });
+    } catch {
+      // fetch自体が例外を投げた(通信が切れた等)。api/analyze.jsのdoSearch()と
+      // 同じ考え方(回数が戻ったか確認できないためDETAIL_FAILURE_MESSAGE_BASEを使う)。
+      throw new Error(DETAIL_FAILURE_MESSAGE_BASE);
+    }
 
     const data = await response.json();
 
@@ -8154,14 +8164,25 @@ async function openDetailModal(index) {
       if (response.status === 503 && data.error === 'trial_quota_unavailable') {
         throw new Error('ただいま回数を確認できません。時間をおいて、もう一度お試しください。');
       }
-      throw new Error(data.error || '取得に失敗しました');
+      // サーバー側で「使える結果が返せなかった」と判断した場合(タイムアウト・
+      // Anthropicのエラー・応答が完結していなかった場合)。api/product-detail.jsの
+      // detailFailureBody()が組み立てたmessageをそのまま使う。
+      throw new Error(data.message || data.error || '取得に失敗しました');
     }
 
     const raw = data.content
       .filter(b => b.type === 'text')
       .map(b => b.text)
       .join('');
-    const detail = extractJSON(raw);
+    let detail;
+    try {
+      detail = extractJSON(raw);
+    } catch {
+      // ここに来る時点でサーバーは200(成功)を返しており、回数は戻っていない
+      // (api/analyze.jsのdoSearch()と同じ考え方。通常はlib/anthropicResult.jsの
+      // サーバー側検証で弾かれるはずだが、万一の食い違いに備えて残す)。
+      throw new Error(DETAIL_FAILURE_MESSAGE_BASE);
+    }
 
     detailCache[cacheKey] = detail;
     renderDetailModal(detail, s);
