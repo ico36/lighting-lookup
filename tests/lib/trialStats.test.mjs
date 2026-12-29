@@ -13,6 +13,13 @@ import {
   getTrialFunnelStats,
   getTrialFunnelHistory,
   formatTrialConversionRate,
+  recordTrialSurveyResponse,
+  getTrialSurveyReasonCounts,
+  getTrialSurveyReasonCountsHistory,
+  getRecentTrialFeedback,
+  getNewTrialFeedbackSinceLastReport,
+  markTrialFeedbackReported,
+  TRIAL_FEEDBACK_RETENTION_MONTHS,
 } from '../../lib/trialStats.js';
 import { createPendingTrial, confirmTrial } from '../../lib/trial.js';
 import { jstYearMonthString, addCalendarMonthsJST } from '../../lib/dateMath.js';
@@ -269,4 +276,109 @@ test('formatTrialConversionRate(): 割合を四捨五入したパーセント表
   assert.equal(formatTrialConversionRate(1 / 3), '33%');
   assert.equal(formatTrialConversionRate(1), '100%');
   assert.equal(formatTrialConversionRate(0), '0%');
+});
+
+// ===== アンケートの集計・一覧(工程14-2) =====
+
+test('recordTrialSurveyResponse(): 選択肢ごとの人数(trial:survey:{年月}:{reason})が月単位で残る', async () => {
+  const now = Date.now();
+  const yearMonth = jstYearMonthString(now);
+  await recordTrialSurveyResponse('a@example.com', { reason: 'price' }, { now });
+  await recordTrialSurveyResponse('b@example.com', { reason: 'price' }, { now });
+  await recordTrialSurveyResponse('c@example.com', { reason: 'accuracy' }, { now });
+
+  const counts = await getTrialSurveyReasonCounts(yearMonth);
+
+  assert.equal(counts.price, 2);
+  assert.equal(counts.accuracy, 1);
+  assert.equal(counts.usage, 0);
+  assert.equal(counts.other, 0);
+});
+
+test('recordTrialSurveyResponse(): reasonが無い(未選択)場合は選択肢の人数に数えない', async () => {
+  const now = Date.now();
+  const yearMonth = jstYearMonthString(now);
+  await recordTrialSurveyResponse('no-reason@example.com', { freeText: '理由は選ばなかった' }, { now });
+
+  const counts = await getTrialSurveyReasonCounts(yearMonth);
+
+  assert.deepEqual(counts, { price: 0, accuracy: 0, usage: 0, other: 0 });
+});
+
+test('getTrialSurveyReasonCountsHistory(): 月別の内訳と、直近count件分の合計を両方返す', async () => {
+  const now = Date.now();
+  const lastMonth = addCalendarMonthsJST(now, -1);
+  await recordTrialSurveyResponse('this-month@example.com', { reason: 'price' }, { now });
+  await recordTrialSurveyResponse('last-month-1@example.com', { reason: 'price' }, { now: lastMonth });
+  await recordTrialSurveyResponse('last-month-2@example.com', { reason: 'usage' }, { now: lastMonth });
+
+  const { byMonth, total } = await getTrialSurveyReasonCountsHistory(3, { now });
+
+  assert.equal(byMonth.length, 3);
+  assert.equal(byMonth[2].yearMonth, jstYearMonthString(now));
+  assert.equal(byMonth[2].counts.price, 1);
+  assert.equal(byMonth[1].counts.price, 1);
+  assert.equal(byMonth[1].counts.usage, 1);
+  assert.deepEqual(total, { price: 2, accuracy: 0, usage: 1, other: 0 });
+});
+
+test('getRecentTrialFeedback(): 新しい順に返り、limitで件数を絞れる', async () => {
+  const now = Date.now();
+  await recordTrialSurveyResponse('first@example.com', { reason: 'price', freeText: '1件目' }, { now });
+  await recordTrialSurveyResponse('second@example.com', { reason: 'accuracy', freeText: '2件目' }, { now });
+  await recordTrialSurveyResponse('third@example.com', { reason: 'usage', freeText: '3件目' }, { now });
+
+  const all = await getRecentTrialFeedback(50);
+  assert.deepEqual(all.map((e) => e.freeText), ['3件目', '2件目', '1件目']);
+
+  const limited = await getRecentTrialFeedback(2);
+  assert.deepEqual(limited.map((e) => e.freeText), ['3件目', '2件目']);
+});
+
+test('自由記入はTRIAL_FEEDBACK_RETENTION_MONTHS(13か月)のTTLが付く', async () => {
+  const now = Date.now();
+  await recordTrialSurveyResponse('ttl-check@example.com', { reason: 'other', freeText: 'TTL確認' }, { now });
+
+  const [id] = await redis.lrange(redisKey('trial', 'feedback', 'index'), 0, -1);
+  const ttl = __getTTLSeconds(redisKey('trial', 'feedback', id));
+
+  assert.ok(ttl !== null, 'TTLが付いているはず');
+  const expectedTtlMs = addCalendarMonthsJST(now, TRIAL_FEEDBACK_RETENTION_MONTHS) - now;
+  assert.ok(Math.abs(ttl * 1000 - expectedTtlMs) < 2000, `13か月分のTTLに近い値のはず(実際: ${ttl}秒)`);
+});
+
+test('getNewTrialFeedbackSinceLastReport(): 初回はこれまでの全件を返し、maxIdは最新のid', async () => {
+  const now = Date.now();
+  await recordTrialSurveyResponse('a@example.com', { reason: 'price' }, { now });
+  await recordTrialSurveyResponse('b@example.com', { reason: 'usage' }, { now });
+
+  const { entries, maxId } = await getNewTrialFeedbackSinceLastReport();
+
+  assert.equal(entries.length, 2);
+  assert.equal(maxId, 2);
+});
+
+test('markTrialFeedbackReported()の後は、それ以前の回答を「新しい回答」に含めない', async () => {
+  const now = Date.now();
+  await recordTrialSurveyResponse('old@example.com', { reason: 'price' }, { now });
+  const first = await getNewTrialFeedbackSinceLastReport();
+  await markTrialFeedbackReported(first.maxId);
+
+  await recordTrialSurveyResponse('new@example.com', { reason: 'accuracy' }, { now });
+  const second = await getNewTrialFeedbackSinceLastReport();
+
+  assert.equal(second.entries.length, 1);
+  assert.equal(second.entries[0].reason, 'accuracy');
+});
+
+test('getNewTrialFeedbackSinceLastReport(): 新しい回答が無ければentriesは空で、maxIdは変わらない', async () => {
+  const now = Date.now();
+  await recordTrialSurveyResponse('only@example.com', { reason: 'price' }, { now });
+  const first = await getNewTrialFeedbackSinceLastReport();
+  await markTrialFeedbackReported(first.maxId);
+
+  const second = await getNewTrialFeedbackSinceLastReport();
+
+  assert.deepEqual(second.entries, []);
+  assert.equal(second.maxId, first.maxId);
 });

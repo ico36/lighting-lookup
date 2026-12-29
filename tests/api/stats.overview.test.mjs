@@ -76,6 +76,22 @@ test('無料お試しの月次集計(trialFunnel)を直近6か月分、古い月
   assert.equal(currentMonth.conversionRate, 1);
 });
 
+test('アンケート(trialSurvey)の選択肢ごとの人数(月別・合計)と、自由記入の一覧を返す(工程14-2)', async () => {
+  const { recordTrialSurveyResponse } = await import('../../lib/trialStats.js');
+  const now = Date.now();
+  await recordTrialSurveyResponse('a@example.com', { reason: 'price', freeText: '高いと感じる' }, { now });
+  await recordTrialSurveyResponse('b@example.com', { reason: 'usage' }, { now });
+
+  const res = await callOverview(authHeader());
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.trialSurvey.reasonHistory.total.price, 1);
+  assert.equal(res.body.trialSurvey.reasonHistory.total.usage, 1);
+  assert.equal(res.body.trialSurvey.recentFeedback.length, 2);
+  assert.equal(res.body.trialSurvey.recentFeedback[0].freeText, null, '新しい順。2件目(usage)はfreeText無し');
+  assert.equal(res.body.trialSurvey.recentFeedback[1].freeText, '高いと感じる');
+});
+
 test('直近のスナップショットがあれば、今日の日付でも除外せず比較対象にする', async () => {
   await redis.sadd(CONTRACT_STATUS_ACTIVE_KEY, 'customer@example.com');
   await redis.set(redisKey('company', 'customer@example.com'), { name: 'A', prefecture: '東京都' });

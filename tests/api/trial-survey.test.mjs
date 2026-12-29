@@ -6,9 +6,10 @@ import assert from 'node:assert/strict';
 
 import handler from '../../api/trial-survey.js';
 import { createSessionToken } from '../../api/_auth.js';
-import { __resetFakeRedis, redis, redisKey } from '../support/fakes/redis.mjs';
+import { __resetFakeRedis } from '../support/fakes/redis.mjs';
 import { fakeReq, fakeRes } from '../support/fakeHttp.mjs';
 import { createPendingTrial, confirmTrial } from '../../lib/trial.js';
+import { getRecentTrialFeedback } from '../../lib/trialStats.js';
 
 function authReq(email, { method = 'GET', body } = {}) {
   return fakeReq(body, { method, headers: { authorization: `Bearer ${createSessionToken(email)}` } });
@@ -64,18 +65,18 @@ test('POST: 2回目の回答は記録されない(1人1回)', async () => {
   assert.equal(secondRes.body.reason, 'already_answered');
 });
 
-test('POST: 回答は匿名のtrial:feedbackリストへ保存され、メールアドレスを含まない', async () => {
+test('POST: 回答は匿名で保存され、メールアドレスを含まない(月までの時刻のみ)', async () => {
   const email = 'survey-anonymous@example.com';
   await setupConfirmedTrial(email);
 
   await handler(authReq(email, { method: 'POST', body: { reason: 'other', freeText: '  自由記入のテスト  ' } }), fakeRes());
 
-  const feedback = await redis.lrange(redisKey('trial', 'feedback'), 0, -1);
+  const feedback = await getRecentTrialFeedback();
   assert.equal(feedback.length, 1);
   assert.equal(feedback[0].reason, 'other');
   assert.equal(feedback[0].freeText, '自由記入のテスト', '前後の空白は除くはず');
   assert.ok(!JSON.stringify(feedback[0]).includes(email), 'メールアドレスを含んではいけない');
-  assert.ok(Number.isFinite(feedback[0].submittedAt));
+  assert.match(feedback[0].yearMonth, /^\d{4}-\d{2}$/, '時刻は月までしか保存しないはず');
 });
 
 test('POST: 無効なreason(未選択・不正な値)はnullとして保存する', async () => {
@@ -84,7 +85,7 @@ test('POST: 無効なreason(未選択・不正な値)はnullとして保存す�
 
   await handler(authReq(email, { method: 'POST', body: { reason: 'not-a-valid-reason', freeText: '' } }), fakeRes());
 
-  const feedback = await redis.lrange(redisKey('trial', 'feedback'), 0, -1);
+  const feedback = await getRecentTrialFeedback();
   assert.equal(feedback[0].reason, null);
   assert.equal(feedback[0].freeText, null, '空文字はnullとして保存する');
 });
@@ -96,7 +97,7 @@ test('POST: 自由記入は500文字を超える分を切り詰める', async ()
 
   await handler(authReq(email, { method: 'POST', body: { freeText: longText } }), fakeRes());
 
-  const feedback = await redis.lrange(redisKey('trial', 'feedback'), 0, -1);
+  const feedback = await getRecentTrialFeedback();
   assert.equal(feedback[0].freeText.length, 500);
 });
 

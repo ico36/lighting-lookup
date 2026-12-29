@@ -17,10 +17,15 @@
 import { requireStatsAuth } from './_auth';
 import { buildActiveContractPrefectureStats, getPendingDeletionCount } from '../../lib/contractStats';
 import { getPreviousSnapshot, getSnapshotHistory, computeDiff } from '../../lib/statsSnapshots';
-import { getTrialFunnelHistory } from '../../lib/trialStats';
+import {
+  getTrialFunnelHistory,
+  getTrialSurveyReasonCountsHistory,
+  getRecentTrialFeedback,
+} from '../../lib/trialStats';
 
 const HISTORY_LIMIT = 12; // 直近12週(約3か月)分
 const TRIAL_FUNNEL_MONTHS = 6; // 無料お試しの月次集計(工程14)。直近6か月分
+const TRIAL_FEEDBACK_RECENT_LIMIT = 50; // 自由記入の一覧(工程14-2)。新しい順50件
 
 export default async function handler(req, res) {
   if (req.method !== 'GET') {
@@ -31,13 +36,16 @@ export default async function handler(req, res) {
   if (!email) return; // requireStatsAuth内で既に401/500レスポンス済み
 
   try {
-    const [current, pendingDeletion, baseline, history, trialFunnel] = await Promise.all([
-      buildActiveContractPrefectureStats(),
-      getPendingDeletionCount(),
-      getPreviousSnapshot(),
-      getSnapshotHistory(HISTORY_LIMIT),
-      getTrialFunnelHistory(TRIAL_FUNNEL_MONTHS),
-    ]);
+    const [current, pendingDeletion, baseline, history, trialFunnel, surveyReasonHistory, recentFeedback] =
+      await Promise.all([
+        buildActiveContractPrefectureStats(),
+        getPendingDeletionCount(),
+        getPreviousSnapshot(),
+        getSnapshotHistory(HISTORY_LIMIT),
+        getTrialFunnelHistory(TRIAL_FUNNEL_MONTHS),
+        getTrialSurveyReasonCountsHistory(TRIAL_FUNNEL_MONTHS),
+        getRecentTrialFeedback(TRIAL_FEEDBACK_RECENT_LIMIT),
+      ]);
 
     const diff = computeDiff(current, baseline);
 
@@ -52,6 +60,7 @@ export default async function handler(req, res) {
       },
       history: history.map((h) => ({ date: h.date, total: h.total })),
       trialFunnel,
+      trialSurvey: { reasonHistory: surveyReasonHistory, recentFeedback },
     });
   } catch (err) {
     console.error('[stats-overview] 統計の取得に失敗しました:', err);
