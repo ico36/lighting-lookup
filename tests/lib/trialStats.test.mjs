@@ -1,13 +1,21 @@
 // tests/lib/trialStats.test.mjs
-// lib/trialStats.js の単体テスト。無料お試しの匿名の月次集計(書き込み部分のみ、
-// 表示・アンケートは別工程)を対象にする。
+// lib/trialStats.js の単体テスト。無料お試しの匿名の月次集計の書き込み・読み出し
+// (getTrialFunnelStats/getTrialFunnelHistory、工程14)を対象にする。アンケート
+// (recordTrialSurveyResponse等)のAPI経由の挙動はtests/api/trial-survey.test.mjsで
+// 確認済みのため、ここでは月をまたいだ集計の組み立てだけを追加で確認する。
 
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { recordTrialStatsEvent, TRIAL_STATS_EVENTS } from '../../lib/trialStats.js';
+import {
+  recordTrialStatsEvent,
+  TRIAL_STATS_EVENTS,
+  getTrialFunnelStats,
+  getTrialFunnelHistory,
+  formatTrialConversionRate,
+} from '../../lib/trialStats.js';
 import { createPendingTrial, confirmTrial } from '../../lib/trial.js';
-import { jstYearMonthString } from '../../lib/dateMath.js';
+import { jstYearMonthString, addCalendarMonthsJST } from '../../lib/dateMath.js';
 import { __resetFakeRedis, __getTTLSeconds, redis, redisKey } from '../support/fakes/redis.mjs';
 
 beforeEach(() => {
@@ -189,4 +197,76 @@ test('searched等の他のイベントはTTLに影響しない', async () => {
 
   const ttl = __getTTLSeconds(redisKey('trial', 'counted', email));
   assert.ok(ttl !== null, 'sentで付いたTTLはsearchedでは外れないはず');
+});
+
+// ===== getTrialFunnelStats/getTrialFunnelHistory(工程14) =====
+
+test('getTrialFunnelStats(): 各項目の人数と、登録完了→契約の割合を返す', async () => {
+  const now = Date.now();
+  const yearMonth = jstYearMonthString(now);
+  await recordTrialStatsEvent('a@example.com', 'sent', { createdAt: now });
+  await recordTrialStatsEvent('b@example.com', 'sent', { createdAt: now });
+  await recordTrialStatsEvent('a@example.com', 'confirmed', { createdAt: now });
+  await recordTrialStatsEvent('b@example.com', 'confirmed', { createdAt: now });
+  await recordTrialStatsEvent('a@example.com', 'converted', { createdAt: now });
+
+  const result = await getTrialFunnelStats(yearMonth);
+
+  assert.equal(result.yearMonth, yearMonth);
+  assert.equal(result.sent, 2);
+  assert.equal(result.confirmed, 2);
+  assert.equal(result.converted, 1);
+  assert.equal(result.conversionRate, 0.5);
+});
+
+test('getTrialFunnelStats(): 登録完了(confirmed)が0人の月はconversionRateがnull', async () => {
+  const yearMonth = jstYearMonthString(Date.now());
+
+  const result = await getTrialFunnelStats(yearMonth);
+
+  assert.equal(result.confirmed, 0);
+  assert.equal(result.conversionRate, null);
+});
+
+test('getTrialFunnelStats(): 記録が無い項目は0として返る(未定義にならない)', async () => {
+  const yearMonth = jstYearMonthString(Date.now());
+  await recordTrialStatsEvent('only-sent@example.com', 'sent', { createdAt: Date.now() });
+
+  const result = await getTrialFunnelStats(yearMonth);
+
+  for (const event of TRIAL_STATS_EVENTS) {
+    assert.ok(Number.isInteger(result[event]), `${event}は整数で返るはず`);
+  }
+  assert.equal(result.confirmed, 0);
+});
+
+test('getTrialFunnelHistory(): 古い月→新しい月の順でcount件返し、月をまたいだ集計も正しく拾う', async () => {
+  const now = Date.now();
+  const lastMonth = addCalendarMonthsJST(now, -1);
+  await recordTrialStatsEvent('this-month@example.com', 'sent', { createdAt: now });
+  await recordTrialStatsEvent('last-month@example.com', 'sent', { createdAt: lastMonth });
+
+  const history = await getTrialFunnelHistory(3, { now });
+
+  assert.equal(history.length, 3);
+  assert.deepEqual(
+    history.map((h) => h.yearMonth),
+    [jstYearMonthString(addCalendarMonthsJST(now, -2)), jstYearMonthString(lastMonth), jstYearMonthString(now)]
+  );
+  assert.equal(history[1].sent, 1, '前月分');
+  assert.equal(history[2].sent, 1, '当月分');
+  assert.equal(history[0].sent, 0, '2か月前は0件のはず');
+});
+
+// ===== formatTrialConversionRate() =====
+
+test('formatTrialConversionRate(): nullは「－」', () => {
+  assert.equal(formatTrialConversionRate(null), '－');
+});
+
+test('formatTrialConversionRate(): 割合を四捨五入したパーセント表記', () => {
+  assert.equal(formatTrialConversionRate(0.5), '50%');
+  assert.equal(formatTrialConversionRate(1 / 3), '33%');
+  assert.equal(formatTrialConversionRate(1), '100%');
+  assert.equal(formatTrialConversionRate(0), '0%');
 });

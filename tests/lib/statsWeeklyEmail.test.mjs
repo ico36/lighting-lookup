@@ -149,3 +149,31 @@ test('STATS_VIEWER_EMAILSが空でも例外にならず、ranはtrueのまま終
   assert.deepEqual(result.recipients.failed, []);
   assert.equal(fetchCalls.length, 0);
 });
+
+// --- 無料お試しの月次集計(工程14) ---
+
+test('本文に無料お試し(当月・前月)の人数と、登録完了→契約の割合を含む', async () => {
+  const { recordTrialStatsEvent } = await import('../../lib/trialStats.js');
+  await seedActiveAccount('customer@example.com', '東京都');
+  await recordTrialStatsEvent('trial-a@example.com', 'sent', { createdAt: MONDAY_MS });
+  await recordTrialStatsEvent('trial-a@example.com', 'confirmed', { createdAt: MONDAY_MS });
+  await recordTrialStatsEvent('trial-a@example.com', 'converted', { createdAt: MONDAY_MS });
+  await recordTrialStatsEvent('trial-b@example.com', 'sent', { createdAt: MONDAY_MS });
+
+  const result = await runWeeklyStatsEmail({ now: MONDAY_MS });
+
+  assert.equal(result.ran, true);
+  const body = JSON.parse(fetchCalls[0].options.body);
+  assert.match(body.text, /■ 無料お試し（当月・前月）/);
+  assert.match(body.text, /2026-11：確認メール2人／登録完了1人／検索1回以上0人／5回使い切り0人／契約1人／登録完了→契約 100%/);
+});
+
+test('登録完了(confirmed)が0人の月は、割合を「－」にする', async () => {
+  await seedActiveAccount('customer@example.com', '東京都');
+
+  const result = await runWeeklyStatsEmail({ now: MONDAY_MS });
+
+  assert.equal(result.ran, true);
+  const body = JSON.parse(fetchCalls[0].options.body);
+  assert.match(body.text, /2026-11：確認メール0人／登録完了0人／検索1回以上0人／5回使い切り0人／契約0人／登録完了→契約 －/);
+});

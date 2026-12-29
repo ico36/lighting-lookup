@@ -1576,6 +1576,25 @@
   <div id="quota-limit-notice" class="quota-limit-notice" style="display:none;">
     <div id="quota-limit-message"></div>
     <div id="quota-limit-actions" class="quota-limit-actions"></div>
+    <!-- 無料お試し・検索5回使い切り画面の任意アンケート(工程14、質問9)。
+         「プランを見る」ボタンより下に控えめに置く。答えなくても申し込みに進める。 -->
+    <div id="trial-survey-wrap" style="display:none;margin-top:16px;padding-top:14px;border-top:1px solid rgba(204,0,0,0.3);color:var(--text);font-weight:normal;">
+      <div id="trial-survey-form">
+        <div style="font-size:13px;font-weight:600;margin-bottom:8px;">よろしければ、ご意見をお聞かせください（任意）</div>
+        <div style="font-size:13px;margin-bottom:8px;">お申し込みを迷われている理由があれば、教えてください</div>
+        <div style="font-size:13px;line-height:2;margin-bottom:8px;">
+          <label style="display:block;cursor:pointer;"><input type="radio" name="trial-survey-reason" value="price"> 料金が高い</label>
+          <label style="display:block;cursor:pointer;"><input type="radio" name="trial-survey-reason" value="accuracy"> 精度が不十分</label>
+          <label style="display:block;cursor:pointer;"><input type="radio" name="trial-survey-reason" value="usage"> 使う機会が少ない</label>
+          <label style="display:block;cursor:pointer;"><input type="radio" name="trial-survey-reason" value="other"> その他</label>
+        </div>
+        <textarea id="trial-survey-free-text" maxlength="500" placeholder="自由記入（任意）" style="width:100%;min-height:70px;font-size:13px;font-family:inherit;"></textarea>
+        <div style="font-size:11px;color:var(--text2);margin-top:4px;">お名前や連絡先などの個人情報は書かないでください。</div>
+        <button type="button" id="trial-survey-submit-btn" onclick="submitTrialSurvey()"
+          style="margin-top:10px;background:none;border:1px solid var(--border);color:var(--text);padding:8px 16px;border-radius:6px;font-size:13px;cursor:pointer;font-family:inherit;">送信</button>
+      </div>
+      <div id="trial-survey-done" style="display:none;font-size:13px;">ご回答ありがとうございました。</div>
+    </div>
   </div>
 
   <div class="input-card">
@@ -2861,8 +2880,10 @@ function renderQuota() {
         '無料お試しの検索5回を使い切りました。続けて検索するには、プランのお申し込みが必要です。保存した案件と見積書は、このままご覧いただけます。';
       renderUpgradeCta('quota-limit-actions');
       noticeEl.style.display = 'block';
+      maybeShowTrialSurvey(); // 任意アンケート(工程14)。未回答の場合だけ出す。
     } else {
       noticeEl.style.display = 'none';
+      document.getElementById('trial-survey-wrap').style.display = 'none';
     }
 
     applyQuotaToSearchButton();
@@ -4035,6 +4056,64 @@ async function handleTrialCheckoutReturn() {
   }
   // 上限まで試したが反映されなかった。通知は出したままにする
   // (Webhook・日次cronがいずれ反映するため、利用者が後で開き直せば最新の状態が見える)。
+}
+
+// ===== 無料お試しの任意アンケート(工程14、質問9) =====
+//
+// 検索5回使い切り画面(renderQuota()のtrial分岐、remaining===0)にだけ出す。
+// 同じ人には再び出さない(api/trial-survey.jsのGETで既に回答済みかどうかを確認)。
+// 一度確認できたら以後は再フェッチしない(trialSurveyStatus)。
+
+let trialSurveyStatus = null; // null=未確認, 'pending'=表示可, 'answered'=表示しない
+
+async function maybeShowTrialSurvey() {
+  const wrap = document.getElementById('trial-survey-wrap');
+  if (!wrap) return;
+
+  if (trialSurveyStatus === null) {
+    try {
+      const response = await authFetch('/api/trial-survey');
+      if (response.ok) {
+        const data = await response.json();
+        trialSurveyStatus = data.answered ? 'answered' : 'pending';
+      }
+    } catch (err) {
+      return; // 控えめな任意機能のため、取得できなければ静かに諦める(エラー表示しない)。
+    }
+  }
+
+  if (trialSurveyStatus !== 'pending') {
+    wrap.style.display = 'none';
+    return;
+  }
+
+  document.getElementById('trial-survey-form').style.display = 'block';
+  document.getElementById('trial-survey-done').style.display = 'none';
+  wrap.style.display = 'block';
+}
+
+async function submitTrialSurvey() {
+  const reason = document.querySelector('input[name="trial-survey-reason"]:checked')?.value || null;
+  const freeText = document.getElementById('trial-survey-free-text').value;
+  const btn = document.getElementById('trial-survey-submit-btn');
+
+  await withButtonGuard(btn, async () => {
+    try {
+      const response = await authFetch('/api/trial-survey', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason, freeText }),
+      });
+      if (response.ok) {
+        trialSurveyStatus = 'answered';
+        document.getElementById('trial-survey-form').style.display = 'none';
+        document.getElementById('trial-survey-done').style.display = 'block';
+      }
+      // 失敗してもエラー表示はしない(任意のアンケートのため、検索結果の確認を妨げない)。
+    } catch (err) {
+      // 通信エラーも同様に静かに諦める。
+    }
+  });
 }
 
 // ===== 新規お申し込み(未契約者向け) =====

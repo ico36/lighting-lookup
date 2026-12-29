@@ -12,6 +12,8 @@ import { saveWeeklySnapshot } from '../../lib/statsSnapshots.js';
 import { fakeReq, fakeRes } from '../support/fakeHttp.mjs';
 import { __resetFakeRedis, redis, redisKey } from '../support/fakes/redis.mjs';
 import * as fakeStripe from '../support/fakes/stripe.mjs';
+import { recordTrialStatsEvent } from '../../lib/trialStats.js';
+import { jstYearMonthString } from '../../lib/dateMath.js';
 
 beforeEach(() => {
   __resetFakeRedis();
@@ -54,6 +56,24 @@ test('認証済みなら現在値・削除待ち件数・比較・履歴を返�
     byPrefectureDelta: null,
   });
   assert.deepEqual(res.body.history, []);
+});
+
+test('無料お試しの月次集計(trialFunnel)を直近6か月分、古い月→新しい月の順で返す(工程14)', async () => {
+  const now = Date.now();
+  await recordTrialStatsEvent('trial-user@example.com', 'sent', { createdAt: now });
+  await recordTrialStatsEvent('trial-user@example.com', 'confirmed', { createdAt: now });
+  await recordTrialStatsEvent('trial-user@example.com', 'converted', { createdAt: now });
+
+  const res = await callOverview(authHeader());
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.trialFunnel.length, 6);
+  const currentMonth = res.body.trialFunnel[5];
+  assert.equal(currentMonth.yearMonth, jstYearMonthString(now));
+  assert.equal(currentMonth.sent, 1);
+  assert.equal(currentMonth.confirmed, 1);
+  assert.equal(currentMonth.converted, 1);
+  assert.equal(currentMonth.conversionRate, 1);
 });
 
 test('直近のスナップショットがあれば、今日の日付でも除外せず比較対象にする', async () => {

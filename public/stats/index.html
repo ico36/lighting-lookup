@@ -87,6 +87,19 @@
   .delta-plus { color: var(--positive); }
   .delta-minus { color: var(--negative); }
   .delta-zero { color: var(--text2); }
+  #trial-funnel-table th, #trial-funnel-table td {
+    text-align: right;
+    padding: 6px 4px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  #trial-funnel-table th:first-child, #trial-funnel-table td:first-child {
+    text-align: left;
+  }
+  #trial-funnel-table th {
+    color: var(--text2);
+    font-weight: 600;
+  }
   .bar-row {
     display: grid;
     grid-template-columns: 70px 1fr 90px;
@@ -192,6 +205,15 @@
       <p class="section-title">契約数の推移</p>
       <div class="history-chart" id="history-chart"></div>
       <div class="history-labels" id="history-labels"></div>
+    </div>
+
+    <!-- 無料お試しの月次集計(工程14)。直近6か月分、古い月→新しい月の順。
+         割合だけでなく必ず人数も並べて出す(決定事項)。 -->
+    <div class="panel" id="trial-funnel-panel" style="display:none;">
+      <p class="section-title">無料お試し(月ごと)</p>
+      <div style="overflow-x:auto;">
+        <table id="trial-funnel-table" style="width:100%;border-collapse:collapse;font-size:13px;"></table>
+      </div>
     </div>
 
     <div class="logout-link" onclick="logout()">ログアウト</div>
@@ -383,6 +405,52 @@ function renderHistory(data) {
     .join('');
 }
 
+// 無料お試しの月次集計(工程14)。api/stats/overview.jsのtrialFunnel(直近6か月分、
+// 古い月→新しい月の順)をそのまま表にする。割合だけでなく必ず人数も並べて出し、
+// 登録完了(confirmed)が0人の月は割合を「－」にする(conversionRateがnullのとき。
+// api/stats/overview.js経由のlib/trialStats.jsのgetTrialFunnelStats()参照)。
+function formatTrialConversionRate(conversionRate) {
+  if (conversionRate === null) return '－';
+  return `${Math.round(conversionRate * 100)}%`;
+}
+
+function renderTrialFunnel(data) {
+  const { trialFunnel } = data;
+  const panel = document.getElementById('trial-funnel-panel');
+  if (!trialFunnel || trialFunnel.length === 0) {
+    panel.style.display = 'none';
+    return;
+  }
+  panel.style.display = 'block';
+
+  const rows = trialFunnel.map((m) => `
+    <tr>
+      <td>${m.yearMonth}</td>
+      <td>${m.sent}</td>
+      <td>${m.confirmed}</td>
+      <td>${m.searched}</td>
+      <td>${m.exhausted}</td>
+      <td>${m.converted}</td>
+      <td>${formatTrialConversionRate(m.conversionRate)}</td>
+    </tr>
+  `).join('');
+
+  document.getElementById('trial-funnel-table').innerHTML = `
+    <thead>
+      <tr>
+        <th>月</th>
+        <th>確認メール</th>
+        <th>登録完了</th>
+        <th>検索1回以上</th>
+        <th>5回使い切り</th>
+        <th>契約</th>
+        <th>登録完了→契約</th>
+      </tr>
+    </thead>
+    <tbody>${rows}</tbody>
+  `;
+}
+
 async function loadOverview() {
   const token = getToken();
   if (!token) return;
@@ -406,6 +474,7 @@ async function loadOverview() {
     renderSummary(data);
     renderPrefectureList(data);
     renderHistory(data);
+    renderTrialFunnel(data);
   } catch (err) {
     document.getElementById('login-email-panel').style.display = 'block';
     showError('login-email-error', '通信エラーが発生しました。もう一度お試しください');
