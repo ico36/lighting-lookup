@@ -1,13 +1,44 @@
 import { requireAuthWithPlan } from './_auth';
-import { reserveSearch, releaseSearch, quotaFromReservation } from '../lib/quota';
-import { reserveTrialSearch, releaseTrialSearch, trialQuotaFromReservation, TrialQuotaUnavailableError } from '../lib/trialQuota';
+import { reserveSearch, releaseSearch, quotaFromReservation, readQuota } from '../lib/quota';
+import {
+  reserveTrialSearch,
+  releaseTrialSearch,
+  trialQuotaFromReservation,
+  buildTrialQuotaResponse,
+  TrialQuotaUnavailableError,
+} from '../lib/trialQuota';
 import { recordTrialStatsEvent } from '../lib/trialStats';
+import { extractUsableResult, UnusableAnthropicResponseError } from '../lib/anthropicResult';
 import {
   quotaExceededBody,
   trialIndividualLimitExceededBody,
   trialDailyLimitExceededBody,
   trialQuotaUnavailableBody,
 } from '../lib/responses';
+
+// 検索が「画面に結果が届かなかった」形で失敗したときの文言。失敗時は必ず回数を
+// 戻してから返す(このファイル内の全ての失敗時レスポンスに共通、決定事項)ため、
+// 「回数は減っていません」の有無を条件分岐させる必要がない(常にこの1文)。
+const SEARCH_FAILURE_MESSAGE =
+  '検索に時間がかかり、結果を取得できませんでした。回数は減っていません。もう一度お試しください。';
+
+// 失敗時のレスポンス本文を組み立てる。quotaの再取得に失敗しても(Redis障害等)
+// レスポンス自体は返す(quotaキーを省略するだけ。失敗時にさらに500を重ねない)。
+async function buildSearchFailureBody({ isTrial, email, limits, period, campaign }) {
+  let quota = null;
+  try {
+    quota = isTrial
+      ? await buildTrialQuotaResponse(email)
+      : await readQuota({ email, limits, period, campaign });
+  } catch (err) {
+    console.warn(`[analyze] ${email} の失敗時quota再取得に失敗しました:`, err);
+  }
+  return {
+    message: SEARCH_FAILURE_MESSAGE,
+    quotaReverted: true,
+    ...(quota ? { quota } : {}),
+  };
+}
 
 // 型番テキスト・写真から後継器／互換品をWeb検索付きで調査するAPI
 //
@@ -280,7 +311,34 @@ export default async function handler(req, res) {
         } else {
           await releaseSearch({ email, period, counted: reservation.counted });
         }
-        return res.status(response.status).json({ error: data.error?.message || 'API error' });
+        return res.status(response.status).json({
+          error: data.error?.message || 'API error',
+          ...(await buildSearchFailureBody({ isTrial, email, limits, period, campaign })),
+        });
+      }
+
+      // response.ok（HTTP的な成功）だけでは「使える結果が返ってきた」ことを保証
+      // しない。max_tokensでの打ち切り・web_search等のサーバー側ツールによる
+      // pause_turn等、200のまま本文が完結していない場合がある（このファイルの
+      // import元、lib/anthropicResult.jsの冒頭コメント参照）。画面側のJSON解析
+      // （extractJSON()）と同じ基準でここでも検証し、使えない場合は回数を戻して
+      // 失敗として返す。
+      try {
+        extractUsableResult(data);
+      } catch (err) {
+        if (!(err instanceof UnusableAnthropicResponseError)) throw err;
+        console.error(
+          `[analyze] ${email} の検索でAnthropicの応答が使えませんでした(stop_reason=${data?.stop_reason}): ${err.message}`
+        );
+        if (isTrial) {
+          await releaseTrialSearch(email, reservation);
+        } else {
+          await releaseSearch({ email, period, counted: reservation.counted });
+        }
+        return res.status(502).json({
+          error: 'incomplete_ai_response',
+          ...(await buildSearchFailureBody({ isTrial, email, limits, period, campaign })),
+        });
       }
 
       if (isTrial) {
@@ -294,7 +352,7 @@ export default async function handler(req, res) {
     } catch (err) {
       // Anthropicへの接続失敗・レスポンスのJSON解析失敗・上記タイムアウトによる
       // AbortError(err.name === 'AbortError')など。確保した枠を戻してから
-      // 外側のcatchに投げ直す（500レスポンスの生成はそちらに任せる）。
+      // 外側のcatchに投げ直す（500/504レスポンスの生成はそちらに任せる）。
       if (isTrial) {
         await releaseTrialSearch(email, reservation);
       } else {
@@ -307,11 +365,18 @@ export default async function handler(req, res) {
       clearTimeout(timeoutId);
     }
   } catch (err) {
-    if (err.name === 'AbortError') {
+    const isTimeout = err.name === 'AbortError';
+    if (isTimeout) {
       console.error('Anthropic API timeout (>55s)');
-      return res.status(504).json({ error: 'AIの応答に時間がかかりすぎたため中断しました。もう一度お試しください。' });
+    } else {
+      console.error('Server error:', err);
     }
-    console.error('Server error:', err);
-    return res.status(500).json({ error: 'サーバーエラーが発生しました' });
+    // ここに来る時点で、直前にreserveした枠は（存在すれば）上のcatchで既に
+    // releaseされている。失敗時は必ず回数を戻してから返す、という方針を
+    // タイムアウト・想定外のエラーの両方に揃える。
+    return res.status(isTimeout ? 504 : 500).json({
+      error: isTimeout ? 'timeout' : 'server_error',
+      ...(await buildSearchFailureBody({ isTrial, email, limits, period, campaign })),
+    });
   }
 }

@@ -135,6 +135,84 @@ test('契約者: Anthropicがエラーを返したら回数を戻す(消費し�
   assert.equal(retry.body.quota.used, 1, '失敗分は消費されていないはず');
 });
 
+// ===== 応答が完結していない場合(2026-12-29発覚の不具合の修正) =====
+// response.ok(HTTP的には200)でも、stop_reasonがmax_tokens/pause_turn/refusalの
+// 場合やJSONが取り出せない場合は「使える結果ではない」として扱い、回数を戻す
+// (lib/anthropicResult.js参照)。
+
+test('契約者: stop_reasonがmax_tokensの場合は502で回数を戻す', async () => {
+  wirePaidCustomer(EMAIL, { searchLimit: 20 });
+  stubAnthropicOk({ content: [{ type: 'text', text: '{"original_model":"A' }], stop_reason: 'max_tokens' });
+
+  const res = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123' }), res);
+
+  assert.equal(res.statusCode, 502);
+  assert.equal(res.body.error, 'incomplete_ai_response');
+  assert.equal(res.body.quotaReverted, true);
+  assert.match(res.body.message, /回数は減っていません/);
+  assert.equal(res.body.quota.used, 0, '回数が戻っているはず');
+
+  stubAnthropicOk();
+  const retry = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123' }), retry);
+  assert.equal(retry.statusCode, 200);
+  assert.equal(retry.body.quota.used, 1, '失敗分は消費されていないはず');
+});
+
+test('契約者: JSONとして取り出せない本文の場合は502で回数を戻す', async () => {
+  wirePaidCustomer(EMAIL, { searchLimit: 20 });
+  stubAnthropicOk({ content: [{ type: 'text', text: 'これはJSONではありません' }], stop_reason: 'end_turn' });
+
+  const res = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123' }), res);
+
+  assert.equal(res.statusCode, 502);
+  assert.equal(res.body.error, 'incomplete_ai_response');
+  assert.equal(res.body.quota.used, 0);
+});
+
+test('trial: stop_reasonがpause_turnの場合は502で個人の回数を戻す', async () => {
+  await setupConfirmedTrial(TRIAL_EMAIL);
+  stubAnthropicOk({ content: [{ type: 'text', text: '{"a":1' }], stop_reason: 'pause_turn' });
+
+  const res = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), res);
+
+  assert.equal(res.statusCode, 502);
+  assert.equal(res.body.error, 'incomplete_ai_response');
+  assert.equal(res.body.quotaReverted, true);
+  assert.equal(res.body.quota.plan, 'trial');
+  assert.equal(res.body.quota.used, 0, '個人の回数が戻っているはず');
+
+  stubAnthropicOk();
+  const retry = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), retry);
+  assert.equal(retry.statusCode, 200);
+  assert.equal(retry.body.quota.used, 1, '失敗分は消費されていないはず');
+});
+
+test('stop_reasonが無い(未指定)既存のテストダブルは従来どおり成功する(end_turnだけ許可する設計ではない)', async () => {
+  wirePaidCustomer(EMAIL, { searchLimit: 20 });
+  stubAnthropicOk({ content: [{ type: 'text', text: '{}' }] }); // stop_reasonを指定しない
+
+  const res = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123' }), res);
+  assert.equal(res.statusCode, 200);
+});
+
+test('契約者: Anthropicがエラーを返した場合のレスポンスにもmessage/quotaRevertedが付く', async () => {
+  wirePaidCustomer(EMAIL, { searchLimit: 20 });
+  stubAnthropicError(500);
+
+  const res = fakeRes();
+  await handler(authReq(EMAIL, { modelNum: 'ABC-123' }), res);
+
+  assert.equal(res.statusCode, 500);
+  assert.equal(res.body.quotaReverted, true);
+  assert.match(res.body.message, /回数は減っていません/);
+});
+
 test('入力検証: 型番も写真も無ければ400で、回数は確保しない', async () => {
   wirePaidCustomer(EMAIL, { searchLimit: 20 });
 
