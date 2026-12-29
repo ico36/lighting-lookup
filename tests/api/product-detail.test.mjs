@@ -206,6 +206,32 @@ test('trial: 回数を確認できない(Redis障害)ときは503・trial_quota_
   assert.equal(res.body.error, 'trial_quota_unavailable');
 });
 
+// ===== お試しの当日の失敗回数が上限(10回、検索と合算)に達した場合 =====
+
+test('trial: analyze.js側ですでに10回失敗していると、product-detail.jsでもreserve前に429で止める(合算)', async () => {
+  await setupConfirmedTrial(TRIAL_EMAIL);
+  const { recordTrialFailure } = await import('../../lib/trialQuota.js');
+  for (let i = 0; i < 10; i++) {
+    await recordTrialFailure(TRIAL_EMAIL); // api/analyze.js側の失敗を模す
+  }
+
+  const res = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { model: 'ABC-123' }), res);
+
+  assert.equal(res.statusCode, 429);
+  assert.equal(res.body.error, 'trial_failure_limit_exceeded');
+});
+
+test('契約者: 失敗回数の上限は適用されない', async () => {
+  wirePaidCustomer(EMAIL);
+  stubAnthropicError(500);
+  for (let i = 0; i < 15; i++) {
+    const res = fakeRes();
+    await handler(authReq(EMAIL, { model: 'ABC-123' }), res);
+    assert.equal(res.statusCode, 500);
+  }
+});
+
 // ===== 応答が完結していない場合(api/analyze.jsと同じ基準、2026-12-29発覚の不具合の修正) =====
 
 test('trial: stop_reasonがmax_tokensの場合は502で回数を戻す', async () => {

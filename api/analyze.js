@@ -5,10 +5,12 @@ import {
   releaseTrialSearch,
   trialQuotaFromReservation,
   buildTrialQuotaResponse,
+  isTrialFailureBlocked,
+  recordTrialFailure,
   TrialQuotaUnavailableError,
 } from '../lib/trialQuota';
 import { recordTrialStatsEvent } from '../lib/trialStats';
-import { extractUsableResult, UnusableAnthropicResponseError } from '../lib/anthropicResult';
+import { callAnthropicWithRetry } from '../lib/anthropicCall';
 import {
   claimRequestSlot,
   completeRequestSlot,
@@ -21,6 +23,7 @@ import {
   trialIndividualLimitExceededBody,
   trialDailyLimitExceededBody,
   trialQuotaUnavailableBody,
+  trialFailureLimitExceededBody,
 } from '../lib/responses';
 
 // 検索が「画面に結果が届かなかった」形で失敗したときの文言。失敗時は必ず回数を
@@ -64,9 +67,30 @@ async function clearDedupOnFailure(validRequestId, email) {
 //   - 有効なセッショントークンさえあれば任意のsystem/messagesでAnthropic APIを
 //     呼べてしまう（照明と無関係な用途にAPIキーを使える）穴を塞ぐため
 //
-// web_search込みのClaude API呼び出しは数十秒かかることがあるため、
-// Vercel Hobbyプランで許容される上限（60秒）まで実行時間を延長する。
-export const config = { maxDuration: 60 };
+// 2026-11-01にHobbyからProへ移行済み(Vercel公式ドキュメント上、Proの上限は
+// 既定300秒・ベータ無効で最大800秒)。pause_turnの継続・応答が完結していない
+// 場合の自動1回やり直し(lib/anthropicCall.js)を含めても、TOTAL_TIME_BUDGET_MSの
+// 180秒+前後の処理(入力検証・Redis呼び出し・レスポンス組み立て)の余裕30秒で
+// 足りるため、210秒に留める(Proの既定300秒の範囲内。800秒まで延ばす必要はない)。
+export const config = { maxDuration: 210 };
+
+// Anthropic呼び出し全体(pause_turnの継続・応答が完結していない場合の
+// やり直しを含む)に使える合計時間。lib/anthropicCall.jsが、この値から導いた
+// 締め切りを基準に毎回の呼び出しのタイムアウトを計算する(固定秒数を
+// 積み上げない理由はlib/anthropicCall.jsの冒頭コメント参照)。
+const TOTAL_TIME_BUDGET_MS = 180000;
+
+// max_tokens: 以前は1500だったが、後継器・代替品候補が複数件になる場合や
+// web_searchを重ねた後の最終回答で、本文が途中で切れてstop_reason:'max_tokens'
+// になることがあった(2026-12-29発覚)。出力トークンの実コストは実際に使った分
+// だけ発生する(上限を上げただけでは課金されない)ため、十分な余裕を持たせる。
+const MAX_TOKENS = 3000;
+
+// web_searchの回数上限。Anthropic公式ドキュメントの目安(単純な事実確認は
+// 1〜3回、比較・複数候補の調査は10回以上)に沿い、「元の型番の確認」+
+// 「複数の後継器候補それぞれの確認」を見込んで8回とする(1回$10/1000件=
+// 1セントなので、上限を上げても1検索あたり最大8セント程度の増分に留まる)。
+const MAX_WEB_SEARCH_USES = 8;
 
 // フロント側（public/index.html）の MAX_IMAGES と同じ値に揃えること
 const MAX_IMAGES = 5;
@@ -202,6 +226,14 @@ export default async function handler(req, res) {
   // try/catchの内側で代入する(宣言はouter catchからも参照できるようここに置く)。
   let validRequestId = null;
 
+  // --- お試しの当日の失敗回数が上限(10回)に達していないか ---
+  // 失敗を繰り返すたびにAnthropicを呼んでしまうとAPI代だけがかかるため、
+  // reserve(ひいてはAnthropic呼び出し)より前に止める。契約者には適用しない
+  // (決定事項、lib/trialQuota.jsのisTrialFailureBlocked()参照)。
+  if (isTrial && (await isTrialFailureBlocked(email))) {
+    return res.status(429).json(trialFailureLimitExceededBody());
+  }
+
   try {
     const { modelNum, note, images } = req.body || {};
 
@@ -323,129 +355,92 @@ export default async function handler(req, res) {
       }
     }
 
-    // ANTHROPIC_TIMEOUT_MS: config.maxDuration（60秒）より短い時間でJS側から
-    // 明示的にfetch()を中断させる。Vercelのmaxduration超過はプロセスごと強制終了
-    // されるため、この下のtry/catch（releaseSearch()の呼び出し）に一切到達できず、
-    // reserveSearch()で確保した枠が解放されないまま残ってしまう（実機のタイムアウトで
-    // 検索回数が消費される事故として確認済み）。maxDurationより先にこちら側で
-    // タイムアウトさせれば、必ずcatchブロックを通って枠を解放できる。
-    // 60秒との差(5秒)は、AbortController発火からreleaseSearch()の完了・レスポンス
-    // 送出までの後処理に要する時間の余裕。
-    const ANTHROPIC_TIMEOUT_MS = 55000;
-    const abortController = new AbortController();
-    const timeoutId = setTimeout(() => abortController.abort(), ANTHROPIC_TIMEOUT_MS);
-
+    // Anthropic呼び出し本体(pause_turnの継続・応答が完結していない場合の
+    // 自動1回やり直しを含む)はlib/anthropicCall.jsに集約。stop_reason・
+    // 所要時間・web_search回数・やり直し回数・入出力トークン数はそちらが
+    // ログに出す(メールアドレス・画像・入力内容は一切渡していない)。
+    let result;
     try {
-      const response = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': process.env.ANTHROPIC_API_KEY,
-          'anthropic-version': '2023-06-01'
-        },
-        body: JSON.stringify({
-          model: 'claude-sonnet-4-6',
-          max_tokens: 1500,
-          system: SYSTEM_PROMPT,
-          messages: messages,
-          tools: [
-            {
-              type: 'web_search_20250305',
-              name: 'web_search'
-            }
-          ]
-        }),
-        signal: abortController.signal
+      result = await callAnthropicWithRetry({
+        messages,
+        system: SYSTEM_PROMPT,
+        maxTokens: MAX_TOKENS,
+        maxWebSearchUses: MAX_WEB_SEARCH_USES,
+        totalTimeBudgetMs: TOTAL_TIME_BUDGET_MS,
+        logPrefix: '[analyze]',
       });
-      const data = await response.json();
-      if (!response.ok) {
-        console.error('Anthropic API error:', data);
-        // 調査結果を返せていないので回数は戻す（利用者から見れば検索は失敗している）。
-        if (isTrial) {
-          await releaseTrialSearch(email, reservation);
-        } else {
-          await releaseSearch({ email, period, counted: reservation.counted });
-        }
-        await clearDedupOnFailure(validRequestId, email);
-        return res.status(response.status).json({
-          error: data.error?.message || 'API error',
-          ...(await buildSearchFailureBody({ isTrial, email, limits, period, campaign })),
-        });
-      }
-
-      // response.ok（HTTP的な成功）だけでは「使える結果が返ってきた」ことを保証
-      // しない。max_tokensでの打ち切り・web_search等のサーバー側ツールによる
-      // pause_turn等、200のまま本文が完結していない場合がある（このファイルの
-      // import元、lib/anthropicResult.jsの冒頭コメント参照）。画面側のJSON解析
-      // （extractJSON()）と同じ基準でここでも検証し、使えない場合は回数を戻して
-      // 失敗として返す。
-      try {
-        extractUsableResult(data);
-      } catch (err) {
-        if (!(err instanceof UnusableAnthropicResponseError)) throw err;
-        console.error(
-          `[analyze] ${email} の検索でAnthropicの応答が使えませんでした(stop_reason=${data?.stop_reason}): ${err.message}`
-        );
-        if (isTrial) {
-          await releaseTrialSearch(email, reservation);
-        } else {
-          await releaseSearch({ email, period, counted: reservation.counted });
-        }
-        await clearDedupOnFailure(validRequestId, email);
-        return res.status(502).json({
-          error: 'incomplete_ai_response',
-          ...(await buildSearchFailureBody({ isTrial, email, limits, period, campaign })),
-        });
-      }
-
-      let responseBody;
-      if (isTrial) {
-        await recordTrialStatsEvent(email, 'searched');
-        if (reservation.used === reservation.limit) {
-          await recordTrialStatsEvent(email, 'exhausted');
-        }
-        responseBody = { ...data, quota: trialQuotaFromReservation(reservation) };
-      } else {
-        responseBody = { ...data, quota: quotaFromReservation(reservation, limits, campaign) };
-      }
-      if (validRequestId) {
-        await completeRequestSlot({
-          kind: 'analyze',
-          email,
-          requestId: validRequestId,
-          contentPayload: dedupContentPayload,
-          responseBody,
-        });
-      }
-      return res.status(200).json(responseBody);
     } catch (err) {
-      // Anthropicへの接続失敗・レスポンスのJSON解析失敗・上記タイムアウトによる
-      // AbortError(err.name === 'AbortError')など。確保した枠を戻してから
-      // 外側のcatchに投げ直す（500/504レスポンスの生成はそちらに任せる）。
+      // ネットワーク例外等、lib/anthropicCall.js自身が吸収しなかった
+      // 想定外のエラー。確保した枠を戻してから外側のcatchに投げ直す
+      // (500レスポンスの生成はそちらに任せる)。
       if (isTrial) {
         await releaseTrialSearch(email, reservation);
+        await recordTrialFailure(email);
       } else {
         await releaseSearch({ email, period, counted: reservation.counted });
       }
       await clearDedupOnFailure(validRequestId, email);
       throw err;
-    } finally {
-      // fetch()が正常に終わった場合もタイムアウトを解除する（放置しても実害は
-      // 無いが、関数終了まで残り続けるタイマーを明示的に片付ける）。
-      clearTimeout(timeoutId);
     }
-  } catch (err) {
-    const isTimeout = err.name === 'AbortError';
-    if (isTimeout) {
-      console.error('Anthropic API timeout (>55s)');
+
+    if (!result.success) {
+      // 使える結果が返せなかった(タイムアウト・Anthropicのエラー・応答が
+      // 完結していなかった、のいずれか)。やり直しても解決しなかった場合のみ
+      // ここに来るため、回数を戻すのと合わせてお試しの失敗回数も1回記録する
+      // (契約者には適用しない)。
+      if (isTrial) {
+        await releaseTrialSearch(email, reservation);
+        await recordTrialFailure(email);
+      } else {
+        await releaseSearch({ email, period, counted: reservation.counted });
+      }
+      await clearDedupOnFailure(validRequestId, email);
+
+      if (result.reason === 'http_error') {
+        console.error('Anthropic API error:', result.data);
+        return res.status(result.status).json({
+          error: result.data?.error?.message || 'API error',
+          ...(await buildSearchFailureBody({ isTrial, email, limits, period, campaign })),
+        });
+      }
+      if (result.reason === 'timeout') {
+        return res.status(504).json({
+          error: 'timeout',
+          ...(await buildSearchFailureBody({ isTrial, email, limits, period, campaign })),
+        });
+      }
+      // result.reason === 'unusable'(やり直し後も応答が完結しなかった)
+      return res.status(502).json({
+        error: 'incomplete_ai_response',
+        ...(await buildSearchFailureBody({ isTrial, email, limits, period, campaign })),
+      });
+    }
+
+    const data = result.data;
+    let responseBody;
+    if (isTrial) {
+      await recordTrialStatsEvent(email, 'searched');
+      if (reservation.used === reservation.limit) {
+        await recordTrialStatsEvent(email, 'exhausted');
+      }
+      responseBody = { ...data, quota: trialQuotaFromReservation(reservation) };
     } else {
-      console.error('Server error:', err);
+      responseBody = { ...data, quota: quotaFromReservation(reservation, limits, campaign) };
     }
-    // ここに来る時点で、直前にreserveした枠は（存在すれば）上のcatchで既に
-    // releaseされている。失敗時は必ず回数を戻してから返す、という方針を
-    // タイムアウト・想定外のエラーの両方に揃える。
-    return res.status(isTimeout ? 504 : 500).json({
-      error: isTimeout ? 'timeout' : 'server_error',
+    if (validRequestId) {
+      await completeRequestSlot({
+        kind: 'analyze',
+        email,
+        requestId: validRequestId,
+        contentPayload: dedupContentPayload,
+        responseBody,
+      });
+    }
+    return res.status(200).json(responseBody);
+  } catch (err) {
+    console.error('Server error:', err);
+    return res.status(500).json({
+      error: 'server_error',
       ...(await buildSearchFailureBody({ isTrial, email, limits, period, campaign })),
     });
   }

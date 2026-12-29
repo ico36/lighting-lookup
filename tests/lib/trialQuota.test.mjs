@@ -13,11 +13,14 @@ import {
   reserveTrialAction,
   peekTrialQuota,
   getTrialDailyLimit,
+  isTrialFailureBlocked,
+  recordTrialFailure,
+  TRIAL_DAILY_FAILURE_LIMIT_VALUE,
   TrialQuotaUnavailableError,
 } from '../../lib/trialQuota.js';
 import { TRIAL_SEARCH_LIMIT, TRIAL_DETAIL_LIMIT } from '../../lib/trial.js';
 import { jstDateOnlyString } from '../../lib/dateMath.js';
-import { __resetFakeRedis, __makeIncrFail, __getTTLSeconds, redis, redisKey } from '../support/fakes/redis.mjs';
+import { __resetFakeRedis, __makeIncrFail, __makeGetFail, __getTTLSeconds, redis, redisKey } from '../support/fakes/redis.mjs';
 
 beforeEach(() => {
   __resetFakeRedis();
@@ -188,4 +191,59 @@ test('reserveTrialAction()で確保した後にreleaseすると、個人・全�
   assert.equal(await redis.get(dailyKey), 0, '全体側も戻っているはず');
   const quota = await peekTrialQuota(email);
   assert.equal(quota.search.used, 0, '個人側も戻っているはず');
+});
+
+// --- 当日の失敗回数の上限(10回、検索・詳細調査合算。2026-12-29発覚の不具合の追加対策) ---
+
+test('isTrialFailureBlocked(): 失敗が無ければfalse', async () => {
+  const email = 'failcount-none@example.com';
+  assert.equal(await isTrialFailureBlocked(email), false);
+});
+
+test('recordTrialFailure(): 上限(10回)未満ならブロックされない', async () => {
+  const email = 'failcount-under@example.com';
+  for (let i = 0; i < TRIAL_DAILY_FAILURE_LIMIT_VALUE - 1; i++) {
+    await recordTrialFailure(email);
+  }
+  assert.equal(await isTrialFailureBlocked(email), false);
+});
+
+test('recordTrialFailure(): 上限(10回)に達するとブロックされる', async () => {
+  const email = 'failcount-over@example.com';
+  for (let i = 0; i < TRIAL_DAILY_FAILURE_LIMIT_VALUE; i++) {
+    await recordTrialFailure(email);
+  }
+  assert.equal(await isTrialFailureBlocked(email), true);
+});
+
+test('失敗回数は検索・詳細調査で分けず合算する(同じメールアドレスの呼び出しを数えるだけ)', async () => {
+  const email = 'failcount-shared@example.com';
+  for (let i = 0; i < TRIAL_DAILY_FAILURE_LIMIT_VALUE; i++) {
+    await recordTrialFailure(email); // api/analyze.js・api/product-detail.jsのどちらからでも同じキーを使う
+  }
+  assert.equal(await isTrialFailureBlocked(email), true);
+});
+
+test('失敗回数のカウンタは他の利用者に影響しない', async () => {
+  const blockedEmail = 'failcount-a@example.com';
+  const otherEmail = 'failcount-b@example.com';
+  for (let i = 0; i < TRIAL_DAILY_FAILURE_LIMIT_VALUE; i++) {
+    await recordTrialFailure(blockedEmail);
+  }
+  assert.equal(await isTrialFailureBlocked(blockedEmail), true);
+  assert.equal(await isTrialFailureBlocked(otherEmail), false);
+});
+
+test('失敗回数のカウンタには当日いっぱいのTTLが付く(翌日まで、の実現方法)', async () => {
+  const email = 'failcount-ttl@example.com';
+  await recordTrialFailure(email);
+  const key = redisKey('trial', 'failcount', jstDateOnlyString(Date.now()), email);
+  const ttl = __getTTLSeconds(key);
+  assert.ok(ttl !== null && ttl > 0, 'TTLが設定されているはず');
+});
+
+test('isTrialFailureBlocked(): Redis障害時はブロックしない(直後のreserve*()側が別途フェイルクローズするため)', async () => {
+  const email = 'failcount-redis-down@example.com';
+  __makeGetFail(redisKey('trial', 'failcount', jstDateOnlyString(Date.now()), email));
+  assert.equal(await isTrialFailureBlocked(email), false);
 });

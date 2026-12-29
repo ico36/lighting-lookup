@@ -135,6 +135,52 @@ test('契約者: Anthropicがエラーを返したら回数を戻す(消費し�
   assert.equal(retry.body.quota.used, 1, '失敗分は消費されていないはず');
 });
 
+// ===== お試しの当日の失敗回数が上限(10回)に達した場合(2026-12-29発覚の追加対策) =====
+
+test('trial: 当日の失敗が10回に達すると、reserve前に429・trial_failure_limit_exceededで止める', async () => {
+  await setupConfirmedTrial(TRIAL_EMAIL);
+  const { recordTrialFailure } = await import('../../lib/trialQuota.js');
+  for (let i = 0; i < 10; i++) {
+    await recordTrialFailure(TRIAL_EMAIL);
+  }
+
+  const res = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), res);
+
+  assert.equal(res.statusCode, 429);
+  assert.equal(res.body.error, 'trial_failure_limit_exceeded');
+
+  const { peekTrialQuota } = await import('../../lib/trialQuota.js');
+  const quota = await peekTrialQuota(TRIAL_EMAIL);
+  assert.equal(quota.search.used, 0, 'ブロックされた分は回数を確保していないはず');
+});
+
+test('契約者: 失敗が何回続いても止められない(適用しない、決定事項)', async () => {
+  wirePaidCustomer(EMAIL, { searchLimit: 20 });
+  stubAnthropicError(500);
+  for (let i = 0; i < 15; i++) {
+    const res = fakeRes();
+    await handler(authReq(EMAIL, { modelNum: 'ABC-123' }), res);
+    assert.equal(res.statusCode, 500, `${i + 1}回目も失敗するが止められないはず`);
+  }
+});
+
+test('trial: Anthropicが毎回エラーを返す場合、10回失敗した時点でその後ブロックされる', async () => {
+  await setupConfirmedTrial(TRIAL_EMAIL);
+  stubAnthropicError(500);
+
+  for (let i = 1; i <= 10; i++) {
+    const res = fakeRes();
+    await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), res);
+    assert.equal(res.statusCode, 500, `${i}回目は通常どおり失敗するはず`);
+  }
+
+  const eleventh = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), eleventh);
+  assert.equal(eleventh.statusCode, 429);
+  assert.equal(eleventh.body.error, 'trial_failure_limit_exceeded');
+});
+
 // ===== 同じ検索操作の二重計上を防ぐ(requestId、2026-12-29発覚の不具合の修正) =====
 
 test('契約者: 同じrequestId・同じ内容で2回送っても、Anthropicは1回しか呼ばれず回数は1回しか消費されない', async () => {
