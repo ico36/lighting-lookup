@@ -9,6 +9,7 @@ import { fakeReq, fakeRes } from '../support/fakeHttp.mjs';
 import { __setAuth, __reset as __resetAuth } from '../support/fakes/auth.mjs';
 import { __resetFakeRedis, redis, redisKey } from '../support/fakes/redis.mjs';
 import { savePasskey } from '../../lib/passkeyStore.js';
+import { createPendingTrial, confirmTrial } from '../../lib/trial.js';
 
 const EMAIL = 'prompt-api-tester@example.com';
 const THIRTY_ONE_DAYS_MS = 1000 * 60 * 60 * 24 * 31;
@@ -62,6 +63,16 @@ test('POST→GET: 「今はしない」の直後はshow:false、31日後はshow:
   const laterRes = fakeRes();
   await handler(fakeReq(undefined, { method: 'GET' }), laterRes);
   assert.equal(laterRes.body.show, true);
+});
+
+test('GET: お試し確定中のアカウントはshow:false(パスキー未登録・「今はしない」未記録でも)(工程13)', async () => {
+  await createPendingTrial(EMAIL);
+  await confirmTrial(EMAIL);
+
+  const res = fakeRes();
+  await handler(fakeReq(undefined, { method: 'GET' }), res);
+
+  assert.equal(res.body.show, false);
 });
 
 test('GET・POST以外は405', async () => {

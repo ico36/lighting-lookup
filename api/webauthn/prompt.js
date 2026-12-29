@@ -17,8 +17,14 @@
 import { requireAuth } from '../_auth';
 import { listPasskeys } from '../../lib/passkeyStore';
 import { shouldShowPasskeyPrompt, recordPasskeyPromptDismissal } from '../../lib/passkeyPrompt';
+import { isConfirmedTrialUser } from '../../lib/trial';
 
 async function handleShow(req, res, email) {
+  // お試し中は出さない(決定事項)。無料お試し自体の案内と混同させないため。
+  if (await isConfirmedTrialUser(email)) {
+    return res.status(200).json({ show: false });
+  }
+
   // 1件でも登録済みなら、アカウント単位の「今はしない」記録に関わらず表示しない。
   const passkeys = await listPasskeys(email);
   if (passkeys.length > 0) {
