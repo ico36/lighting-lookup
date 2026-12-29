@@ -23,10 +23,14 @@ function errorResponse(status, data) {
 
 beforeEach(() => {
   process.env.ANTHROPIC_API_KEY = 'test-anthropic-key';
+  delete process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION;
+  delete process.env.ANTHROPIC_WEB_SEARCH_MAX_USES;
 });
 
 afterEach(() => {
   globalThis.fetch = REAL_FETCH;
+  delete process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION;
+  delete process.env.ANTHROPIC_WEB_SEARCH_MAX_USES;
 });
 
 const BASE_ARGS = {
@@ -164,6 +168,142 @@ test('fetch自体が本当のネットワーク例外(AbortError以外)を投げ
   };
 
   await assert.rejects(() => callAnthropicWithRetry({ ...BASE_ARGS, totalTimeBudgetMs: 60000 }), /ENOTFOUND/);
+});
+
+// ===== Web検索ツール版・max_usesの環境変数切り替え(2026-12-29 段階2) =====
+
+test('環境変数未設定なら段階1と同じweb_search_20250305・呼び出し元のmaxWebSearchUsesのまま', async () => {
+  let sentBody;
+  globalThis.fetch = async (url, options) => {
+    sentBody = JSON.parse(options.body);
+    return okResponse({ content: [{ type: 'text', text: '{}' }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 50 } });
+  };
+
+  await callAnthropicWithRetry({ ...BASE_ARGS, totalTimeBudgetMs: 60000 });
+
+  const tool = sentBody.tools[0];
+  assert.equal(tool.type, 'web_search_20250305');
+  assert.equal(tool.max_uses, 8);
+});
+
+test('ANTHROPIC_WEB_SEARCH_TOOL_VERSIONを設定すると、そのバージョンのweb_searchツールを使う', async () => {
+  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = '20260209';
+  let sentBody;
+  globalThis.fetch = async (url, options) => {
+    sentBody = JSON.parse(options.body);
+    return okResponse({ content: [{ type: 'text', text: '{}' }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 50 } });
+  };
+
+  await callAnthropicWithRetry({ ...BASE_ARGS, totalTimeBudgetMs: 60000 });
+
+  assert.equal(sentBody.tools[0].type, 'web_search_20260209');
+});
+
+test('ANTHROPIC_WEB_SEARCH_TOOL_VERSIONが許可リストに無い値なら、段階1の既定(20250305)に戻す', async () => {
+  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = 'not-a-real-version';
+  let sentBody;
+  globalThis.fetch = async (url, options) => {
+    sentBody = JSON.parse(options.body);
+    return okResponse({ content: [{ type: 'text', text: '{}' }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 50 } });
+  };
+
+  await callAnthropicWithRetry({ ...BASE_ARGS, totalTimeBudgetMs: 60000 });
+
+  assert.equal(sentBody.tools[0].type, 'web_search_20250305');
+});
+
+test('ANTHROPIC_WEB_SEARCH_MAX_USESを設定すると、呼び出し元のmaxWebSearchUsesより優先する', async () => {
+  process.env.ANTHROPIC_WEB_SEARCH_MAX_USES = '5';
+  let sentBody;
+  globalThis.fetch = async (url, options) => {
+    sentBody = JSON.parse(options.body);
+    return okResponse({ content: [{ type: 'text', text: '{}' }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 50 } });
+  };
+
+  await callAnthropicWithRetry({ ...BASE_ARGS, totalTimeBudgetMs: 60000 }); // 呼び出し元はmaxWebSearchUses:8のまま
+
+  assert.equal(sentBody.tools[0].max_uses, 5);
+});
+
+test('ANTHROPIC_WEB_SEARCH_MAX_USESが不正な値(0・負数・数字以外)なら、呼び出し元のmaxWebSearchUsesのまま', async () => {
+  for (const invalid of ['0', '-1', 'abc', '']) {
+    process.env.ANTHROPIC_WEB_SEARCH_MAX_USES = invalid;
+    let sentBody;
+    globalThis.fetch = async (url, options) => {
+      sentBody = JSON.parse(options.body);
+      return okResponse({ content: [{ type: 'text', text: '{}' }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 50 } });
+    };
+    await callAnthropicWithRetry({ ...BASE_ARGS, totalTimeBudgetMs: 60000 });
+    assert.equal(sentBody.tools[0].max_uses, 8, `invalid=${JSON.stringify(invalid)}`);
+  }
+});
+
+test('新しいツール版でも、cache_controlは変わらず両方(system・tools)に付く', async () => {
+  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = '20260318';
+  let sentBody;
+  globalThis.fetch = async (url, options) => {
+    sentBody = JSON.parse(options.body);
+    return okResponse({ content: [{ type: 'text', text: '{}' }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 50 } });
+  };
+
+  await callAnthropicWithRetry({ ...BASE_ARGS, totalTimeBudgetMs: 60000 });
+
+  assert.deepEqual(sentBody.system[0].cache_control, { type: 'ephemeral', ttl: '1h' });
+  assert.deepEqual(sentBody.tools[0].cache_control, { type: 'ephemeral', ttl: '1h' });
+});
+
+test('新しいツール版でも、残り時間が足りなければ呼び出さずtimeoutになる(時間切れの扱いは変わらない)', async () => {
+  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = '20260209';
+  let callCount = 0;
+  globalThis.fetch = async () => {
+    callCount++;
+    return okResponse({ content: [{ type: 'text', text: '{}' }], stop_reason: 'end_turn', usage: {} });
+  };
+
+  const result = await callAnthropicWithRetry({ ...BASE_ARGS, totalTimeBudgetMs: MINIMUM_CALL_BUDGET_MS - 1000 });
+
+  assert.equal(result.success, false);
+  assert.equal(result.reason, 'timeout');
+  assert.equal(callCount, 0);
+});
+
+test('新しいツール版でも、pause_turnの続きを公式の方法(assistantの内容をそのまま積む)で受け取る', async () => {
+  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = '20260209';
+  const bodies = [];
+  let callCount = 0;
+  globalThis.fetch = async (url, options) => {
+    callCount++;
+    bodies.push(JSON.parse(options.body));
+    if (callCount === 1) {
+      return okResponse({ content: [{ type: 'text', text: '途中' }], stop_reason: 'pause_turn', usage: { input_tokens: 100, output_tokens: 50 } });
+    }
+    return okResponse({ content: [{ type: 'text', text: '{}' }], stop_reason: 'end_turn', usage: { input_tokens: 200, output_tokens: 80 } });
+  };
+
+  const result = await callAnthropicWithRetry({ ...BASE_ARGS, totalTimeBudgetMs: 60000 });
+
+  assert.equal(result.success, true);
+  assert.equal(callCount, 2);
+  assert.equal(bodies[1].tools[0].type, 'web_search_20260209', '継続リクエストでもツール版は変わらないはず');
+  assert.deepEqual(bodies[1].messages[1], { role: 'assistant', content: [{ type: 'text', text: '途中' }] });
+});
+
+test('新しいツール版でも、応答が完結していなければ1回だけ自動でやり直す(回数は呼び出し元が1回分しか数えない設計)', async () => {
+  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = '20260318';
+  let callCount = 0;
+  globalThis.fetch = async () => {
+    callCount++;
+    if (callCount === 1) {
+      return okResponse({ content: [{ type: 'text', text: '{"a":1' }], stop_reason: 'max_tokens', usage: { input_tokens: 100, output_tokens: 3000 } });
+    }
+    return okResponse({ content: [{ type: 'text', text: '{}' }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 50 } });
+  };
+
+  const result = await callAnthropicWithRetry({ ...BASE_ARGS, totalTimeBudgetMs: 60000 });
+
+  assert.equal(result.success, true);
+  assert.equal(result.attempts, 2);
+  assert.equal(callCount, 2);
 });
 
 // ===== プロンプトキャッシュ(2026-12-29 段階1) =====

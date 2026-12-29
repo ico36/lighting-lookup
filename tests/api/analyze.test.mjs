@@ -77,6 +77,8 @@ beforeEach(() => {
   process.env.SESSION_SECRET = 'test-session-secret';
   process.env.ANTHROPIC_API_KEY = 'test-anthropic-key';
   delete process.env.ADMIN_EMAILS;
+  delete process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION;
+  delete process.env.ANTHROPIC_WEB_SEARCH_MAX_USES;
   process.env.STRIPE_PRICE_ID_LIGHT = 'price_light_test';
   process.env.STRIPE_PRICE_ID_STANDARD = 'price_standard_test';
   process.env.STRIPE_PRICE_ID_PRO = 'price_pro_test';
@@ -85,6 +87,8 @@ beforeEach(() => {
 
 afterEach(() => {
   globalThis.fetch = REAL_FETCH;
+  delete process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION;
+  delete process.env.ANTHROPIC_WEB_SEARCH_MAX_USES;
 });
 
 // ===== 契約者(既存の経路、回帰の基準) =====
@@ -324,6 +328,37 @@ test('stop_reasonが無い(未指定)既存のテストダブルは従来どお�
   const res = fakeRes();
   await handler(authReq(EMAIL, { modelNum: 'ABC-123' }), res);
   assert.equal(res.statusCode, 200);
+});
+
+// ===== 段階2: 新しいWeb検索ツール版・max_usesの環境変数切り替え時も、
+// 既存の回数処理(消費・戻し)が変わらないことの確認(api/analyze.js経由) =====
+
+test('trial: 新しいツール版(環境変数)が有効でも、成功時は従来どおり回数が1回消費される', async () => {
+  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = '20260209';
+  process.env.ANTHROPIC_WEB_SEARCH_MAX_USES = '5';
+  await setupConfirmedTrial(TRIAL_EMAIL);
+
+  const res = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.quota.used, 1);
+});
+
+test('trial: 新しいツール版(環境変数)が有効なときにAnthropicがエラーを返しても、回数は戻る(消費しない)', async () => {
+  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = '20260318';
+  await setupConfirmedTrial(TRIAL_EMAIL);
+  stubAnthropicError(500);
+
+  const res = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), res);
+  assert.equal(res.statusCode, 500);
+
+  stubAnthropicOk();
+  const retry = fakeRes();
+  await handler(authReq(TRIAL_EMAIL, { modelNum: 'ABC-123' }), retry);
+  assert.equal(retry.statusCode, 200);
+  assert.equal(retry.body.quota.used, 1, '失敗分は消費されていないはず');
 });
 
 test('契約者: Anthropicがエラーを返した場合のレスポンスにもmessage/quotaRevertedが付く', async () => {
