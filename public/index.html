@@ -1547,6 +1547,11 @@
     <div id="setup-error" style="display:none;color:var(--error);font-size:13px;margin-top:10px;"></div>
     <div style="margin-top:16px;">
       <button class="btn-primary" id="setup-save-btn" style="width:100%;" onclick="saveCompanyInfo('setup')">保存して始める</button>
+      <!-- お試し中に見積書を作ろうとして開いた場合だけ表示する(工程13修正、
+           showEstimateCompanyPrompt()参照)。真の初回設定(ログイン直後の必須入力)では
+           表示しない(「あとで」を選べてしまうと、どの画面でも自社情報なしのまま
+           進めてしまうため)。 -->
+      <button type="button" id="setup-later-btn" style="display:none;width:100%;margin-top:10px;background:none;border:1px solid var(--border);color:var(--text);padding:8px 16px;border-radius:6px;font-size:13px;cursor:pointer;font-family:inherit;" onclick="cancelEstimateCompanyPrompt()">あとで入力する</button>
     </div>
   </div>
 </div>
@@ -4034,12 +4039,12 @@ async function handleTrialCheckoutReturn() {
         const data = await response.json();
         if (data.converted) {
           if (noticeEl) noticeEl.style.display = 'none';
-          // 最新のプラン・残り回数を取り直す(checkCompanyAndRoute()と同じ経路)。
-          const companyResponse = await authFetch('/api/company');
-          if (companyResponse.ok) {
-            const companyData = await companyResponse.json();
-            updateQuota(companyData.quota);
-          }
+          // checkCompanyAndRoute()をもう一度呼び、プラン・残り回数を最新化する
+          // だけでなく、契約への切り替え後にtrial以外になったことで、自社情報が
+          // 未入力のままなら今の必須の入力画面(showCompanySetupGate())がここで
+          // 初めて出るようにする(工程13修正、決定事項:未入力のまま契約した人には
+          // 契約への切り替え後に出す)。
+          await checkCompanyAndRoute();
           return;
         }
       }
@@ -4544,9 +4549,14 @@ async function checkCompanyAndRoute() {
     refreshCartCase();
     refreshAnnouncementsDot();
 
+    // お試し中(data.quota?.plan === 'trial')は、自社情報が未入力でもここでは
+    // 止めない。見積書を作る3つの入口(showEstimateForm()参照)で初めて入力を求める。
+    // 契約した後(trial以外になった後)は、この分岐を通らなくなるため従来どおり
+    // ここで止まる(handleTrialCheckoutReturn()がcheckCompanyAndRoute()を呼び直す
+    // ことで、契約への切り替え後にも同じ判定がかかる)。
     if (!data.tosAccepted) {
       showTosGate();
-    } else if (isCompanyInfoMissingRequiredFields(companyInfo)) {
+    } else if (data.quota?.plan !== 'trial' && isCompanyInfoMissingRequiredFields(companyInfo)) {
       showCompanySetupGate();
     } else {
       document.getElementById('tos-gate').style.display = 'none';
@@ -4612,16 +4622,14 @@ function isCompanyInfoMissingRequiredFields(info) {
   return !info || !info.postalCode || !info.prefecture || !info.addressLine;
 }
 
-function showCompanySetupGate() {
-  document.getElementById('app-main').style.display = 'none';
-  document.getElementById('tos-gate').style.display = 'none';
-  document.getElementById('company-setup-gate').style.display = 'block';
-
-  // 住所必須化より前に登録した既存アカウントがここに戻された場合、既に保存済みの
-  // 社名・電話番号・登録番号・ロゴを空欄に戻すと再入力の手間と「消えた」という
-  // 誤解を招くため、companyInfoがあれば事前入力する(真の初回はcompanyInfoがnullなので
-  // 全欄が空のまま)。社名だけは、真の初回でもcompanySignupSuggestedName(申し込み時に
-  // 入力した社名)があればそれを初期値にする(二度入力を防ぐ)。
+// showCompanySetupGate()(ログイン直後の必須入力)・showEstimateCompanyPrompt()
+// (お試し中に見積書を作ろうとした時の入力、下記)の両方で使う入力欄の初期値設定。
+// 住所必須化より前に登録した既存アカウントがここに戻された場合、既に保存済みの
+// 社名・電話番号・登録番号・ロゴを空欄に戻すと再入力の手間と「消えた」という
+// 誤解を招くため、companyInfoがあれば事前入力する(真の初回はcompanyInfoがnullなので
+// 全欄が空のまま)。社名だけは、真の初回でもcompanySignupSuggestedName(申し込み時に
+// 入力した社名)があればそれを初期値にする(二度入力を防ぐ)。
+function prefillCompanySetupForm() {
   document.getElementById('setup-biz-name').value = companyInfo?.name || companySignupSuggestedName || '';
   document.getElementById('setup-biz-tel').value = companyInfo?.tel || '';
   document.getElementById('setup-biz-license').value = companyInfo?.license || '';
@@ -4633,6 +4641,41 @@ function showCompanySetupGate() {
   renderLogoPreview('setup');
 
   document.getElementById('setup-address-notice').style.display = companyInfo ? 'block' : 'none';
+}
+
+function showCompanySetupGate() {
+  document.getElementById('app-main').style.display = 'none';
+  document.getElementById('tos-gate').style.display = 'none';
+  document.getElementById('company-setup-gate').style.display = 'block';
+  prefillCompanySetupForm();
+}
+
+// お試し中に見積書を作る3つの入口(showEstimateForm()参照)で、自社情報が未入力の
+// ときに呼ぶ。ログイン直後の必須入力(showCompanySetupGate())と同じ画面・同じ
+// 入力欄を再利用するが、「あとで入力する」で元の画面(app-main)に戻れる点と、
+// 保存後にそのまま見積書の作成へ進む点が異なる。pendingCompanySetupActionに
+// 'estimate'を立てておき、saveCompanyInfo()の保存成功時にこの値を見て分岐する。
+let pendingCompanySetupAction = null;
+
+function showEstimateCompanyPrompt() {
+  pendingCompanySetupAction = 'estimate';
+  document.getElementById('setup-save-btn').textContent = '保存して見積書の作成へ進む';
+  document.getElementById('setup-later-btn').style.display = 'block';
+  document.getElementById('app-main').style.display = 'none';
+  document.getElementById('tos-gate').style.display = 'none';
+  document.getElementById('company-setup-gate').style.display = 'block';
+  prefillCompanySetupForm();
+}
+
+// 「あとで入力する」。カート・入力中の検索内容等はこの関数では一切触れない
+// (company-setup-gateをdisplay:noneに戻すだけで、app-main配下のDOM・状態は
+// 表示/非表示の切り替えの間ずっと保持されているため)。
+function cancelEstimateCompanyPrompt() {
+  pendingCompanySetupAction = null;
+  document.getElementById('setup-save-btn').textContent = '保存して始める';
+  document.getElementById('setup-later-btn').style.display = 'none';
+  document.getElementById('company-setup-gate').style.display = 'none';
+  document.getElementById('app-main').style.display = 'block';
 }
 
 function openCompanySettings() {
@@ -5559,6 +5602,15 @@ async function saveCompanyInfo(scope) {
       if (scope === 'setup') {
         document.getElementById('company-setup-gate').style.display = 'none';
         document.getElementById('app-main').style.display = 'block';
+        // お試し中に見積書の入口から来た場合は、保存後そのまま見積書の作成へ進む
+        // (showEstimateCompanyPrompt()参照)。それ以外(ログイン直後の必須入力)は
+        // app-mainを表示するだけの従来どおりの動作にする。
+        if (pendingCompanySetupAction === 'estimate') {
+          pendingCompanySetupAction = null;
+          document.getElementById('setup-save-btn').textContent = '保存して始める';
+          document.getElementById('setup-later-btn').style.display = 'none';
+          showEstimateForm();
+        }
       } else {
         closeCompanySettings();
       }
@@ -8158,7 +8210,17 @@ function copyOrder() {
   });
 }
 
+// 見積書を作る3つの入口(openEstimateFromCart()・openEstimateFromCaseDetail()の
+// 両方がこの関数を呼ぶため、どちらから来ても等しく効く)。お試し中は
+// checkCompanyAndRoute()で自社情報の入力を求めていない(工程13修正)ため、ここで
+// 初めて確認し、未入力ならshowEstimateCompanyPrompt()で入力を求めてから戻ってくる
+// (保存成功時にsaveCompanyInfo()がこの関数を呼び直す)。
 function showEstimateForm() {
+  if (isCompanyInfoMissingRequiredFields(companyInfo)) {
+    showEstimateCompanyPrompt();
+    return;
+  }
+
   renderEstimateCompanyDisplay();
   renderEstimateCartItems();
 
