@@ -24,6 +24,7 @@ import { welcomeEmailSentKey } from '../../lib/welcomeEmail.js';
 import { getSubscriptionStateCached } from '../../lib/subscription.js';
 import * as fakeStripe from '../support/fakes/stripe.mjs';
 import { __resetFakeRedis, redis, redisKey } from '../support/fakes/redis.mjs';
+import { createPendingTrial, confirmTrial, getTrialRecord } from '../../lib/trial.js';
 
 const REAL_FETCH = globalThis.fetch;
 
@@ -93,6 +94,87 @@ test('customer.subscription.updated: created同様に扱う(3Dセキュア確認
   });
 
   assert.equal(await redis.get(redisKey('ls_member_no', 'by_email', email)), '1');
+});
+
+// --- 顧客名の反映を遅らせた分の反映(2026-12の修正) ---
+// api/checkout.jsのhandleCreateCheckout()が、他製品の契約が生きている既存顧客に
+// 対してsubscription.metadata.app_signup_company_nameへ社名を乗せておいた場合、
+// 照明サーチの有効な契約が確認できた(isActive)ここで初めてcustomer.name/metadataへ
+// 反映することを確認する。
+
+test('subscription.metadataにapp_signup_company_nameがあり、照明サーチが有効なら顧客名へ反映する', async () => {
+  const email = 'webhook-deferred-name@example.com';
+  const customerId = wireCustomer(email);
+  fakeStripe.__seedCustomer(customerId, { email, name: '元の名前(KYノート側)' });
+
+  await handleSubscriptionEvent({
+    type: 'customer.subscription.created',
+    data: {
+      object: {
+        id: `sub_${customerId}`,
+        customer: customerId,
+        status: 'active',
+        metadata: { app_signup_company_name: '遅延反映工業' },
+      },
+    },
+  });
+
+  const customer = fakeStripe.__peekCustomer(customerId);
+  assert.equal(customer.name, '遅延反映工業');
+  assert.equal(customer.metadata.signup_company_name, '遅延反映工業');
+});
+
+test('app_signup_company_nameが無いsubscriptionでは、顧客名を変更しない(通常の契約イベント)', async () => {
+  const email = 'webhook-no-deferred-name@example.com';
+  const customerId = wireCustomer(email);
+  fakeStripe.__seedCustomer(customerId, { email, name: '元の名前のまま' });
+
+  await handleSubscriptionEvent(subscriptionCreatedEvent(customerId));
+
+  assert.equal(fakeStripe.__peekCustomer(customerId).name, '元の名前のまま');
+});
+
+test('照明サーチの有効な契約が確認できない(isActive:false)間は、app_signup_company_nameがあっても反映しない', async () => {
+  const email = 'webhook-deferred-name-inactive@example.com';
+  const customerId = wireCustomer(email, { status: 'incomplete' });
+  fakeStripe.__seedCustomer(customerId, { email, name: '元の名前のまま' });
+
+  await handleSubscriptionEvent({
+    type: 'customer.subscription.created',
+    data: {
+      object: {
+        id: `sub_${customerId}`,
+        customer: customerId,
+        status: 'incomplete',
+        metadata: { app_signup_company_name: 'まだ反映されないはず' },
+      },
+    },
+  });
+
+  assert.equal(fakeStripe.__peekCustomer(customerId).name, '元の名前のまま');
+});
+
+test('customers.updateが失敗しても、会員番号採番など他の処理には影響させない', async () => {
+  const email = 'webhook-deferred-name-fail@example.com';
+  const customerId = wireCustomer(email);
+  fakeStripe.__seedCustomer(customerId, { email, name: '元の名前のまま' });
+  fakeStripe.__setHandler('customers.update', async () => {
+    throw new Error('stripe unavailable (test)');
+  });
+
+  await handleSubscriptionEvent({
+    type: 'customer.subscription.created',
+    data: {
+      object: {
+        id: `sub_${customerId}`,
+        customer: customerId,
+        status: 'active',
+        metadata: { app_signup_company_name: '失敗しても他は進むはず' },
+      },
+    },
+  });
+
+  assert.equal(await redis.get(redisKey('ls_member_no', 'by_email', email)), '1', '会員番号採番は影響を受けないはず');
 });
 
 test('対象外のイベント種別は無視する', async () => {
@@ -307,4 +389,68 @@ test('customer.subscription.deleted: 事前にキャッシュされていた有�
 
   const after = await getSubscriptionStateCached(email);
   assert.equal(after.active, false, '解約直後はキャッシュを介さず最新の状態(active=false)を返すべき');
+});
+
+// --- 無料お試しから契約への切り替え(工程9) ---
+
+test('customer.subscription.created: お試し確定者が照明サーチの有効な契約者になったらconvertedにする', async () => {
+  const email = 'webhook-trial-convert@example.com';
+  await createPendingTrial(email);
+  await confirmTrial(email);
+
+  const customerId = wireCustomer(email);
+  fakeStripe.__seedCustomer(customerId, { email });
+
+  await handleSubscriptionEvent(subscriptionCreatedEvent(customerId));
+
+  const trial = await getTrialRecord(email);
+  assert.equal(trial.status, 'converted');
+});
+
+test('customer.subscription.created: KYノートのみの契約(照明サーチのPriceを含まない)ではconvertedにしない', async () => {
+  const email = 'webhook-trial-ky-only@example.com';
+  await createPendingTrial(email);
+  await confirmTrial(email);
+
+  const customerId = wireCustomer(email, { priceId: 'price_ky_note_test' });
+  fakeStripe.__seedCustomer(customerId, { email });
+
+  await handleSubscriptionEvent(subscriptionCreatedEvent(customerId));
+
+  const trial = await getTrialRecord(email);
+  assert.equal(trial.status, 'confirmed', 'KYノートの契約ではお試しが確定したままのはず');
+});
+
+test('customer.subscription.created: pendingのまま(未確定)のトライアルはconvertedにしない', async () => {
+  const email = 'webhook-trial-pending@example.com';
+  await createPendingTrial(email);
+  // confirmTrial()を呼んでいないのでstatusはpendingのまま。
+
+  const customerId = wireCustomer(email);
+  fakeStripe.__seedCustomer(customerId, { email });
+
+  await handleSubscriptionEvent(subscriptionCreatedEvent(customerId));
+
+  const trial = await getTrialRecord(email);
+  assert.equal(trial.status, 'pending', '決定事項1: pendingのままでは確定しない');
+});
+
+test('customer.subscription.created: 2回届いても(created→updated)convertedは1回だけ(べき等)', async () => {
+  const email = 'webhook-trial-convert-twice@example.com';
+  await createPendingTrial(email);
+  await confirmTrial(email);
+
+  const customerId = wireCustomer(email);
+  fakeStripe.__seedCustomer(customerId, { email });
+
+  await handleSubscriptionEvent(subscriptionCreatedEvent(customerId));
+  const firstConvertedAt = (await getTrialRecord(email)).convertedAt;
+
+  await handleSubscriptionEvent({
+    type: 'customer.subscription.updated',
+    data: { object: { id: `sub_${customerId}`, customer: customerId, status: 'active' } },
+  });
+  const secondConvertedAt = (await getTrialRecord(email)).convertedAt;
+
+  assert.equal(secondConvertedAt, firstConvertedAt, '2回目はconvertedAtを上書きしない(markTrialConverted()のべき等性)');
 });

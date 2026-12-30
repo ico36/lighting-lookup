@@ -54,12 +54,16 @@ import {
   discoverAndScheduleOwnerDeletions,
   processDueOwnerDeletions,
   warnIfOwnerDeletionPreviewGraceEnabled,
+  discoverAndScheduleTrialDeletions,
+  processDueTrialDeletions,
 } from '../../lib/ownerDeletion';
 import { processPendingSignupCustomers } from '../../lib/signupCustomerCleanup';
 import { assignMemberNoIfMissing, getMemberNo } from '../../lib/memberNo';
 import { maybeSendWelcomeEmail, welcomeEmailSentKey } from '../../lib/welcomeEmail';
 import { CONTRACT_STATUS_ACTIVE_KEY, reconcileActiveSet } from '../../lib/contractStats';
 import { runWeeklyStatsEmail } from '../../lib/statsWeeklyEmail';
+import { TRIAL_INDEX_KEY, TRIAL_RETENTION_DAYS, isConfirmedTrialUser } from '../../lib/trial';
+import { convertTrialIfEligible } from '../../lib/trialStats';
 
 export default async function handler(req, res) {
   // CRON_SECRET が未設定/空文字だと、比較対象の期待値が文字列
@@ -129,32 +133,46 @@ export default async function handler(req, res) {
   for (const [email, caseIds] of byOwner) {
     let retentionDays;
     try {
-      const { limits, degraded, status, lastPlanLimits } = await getSubscriptionStateCached(email);
-      if (degraded) {
-        // Stripeに聞けなかっただけで、本当に無制限とは限らない。ここで既定値(-1)を
-        // 焼き込むと「二度とアーカイブされない案件」が恒久的に残るため、ステータス
-        // 変更ごと見送って次回のcronに回す（案件は開いたままなので実害はない）。
-        console.warn(
-          `[cron/process-cases] ${email} のプランを取得できなかったため、` +
-            `自動失注を見送りました（対象 ${caseIds.length} 件）。次回のcronで再試行します。`
-        );
-        results.deferred.push(...caseIds);
-        continue;
-      }
-
-      // 解約済み/顧客なしのときだけ、ライトプランの予備値を(1回だけ)取得しておく。
-      // 有効な契約者・支払い遅延中・管理者はresolveAutoLoseRetentionDays()内で
-      // state.limits.retentionDaysをそのまま使うため、ここには来ない。
-      if (status === OWNER_STATUS.CANCELED || status === OWNER_STATUS.NO_CUSTOMER) {
-        if (lightRetentionDaysFallback === null) {
-          lightRetentionDaysFallback = await getLightPlanRetentionDaysFallback();
+      // 【お試し中はgetSubscriptionStateCached()を呼ばない(工程11)】お試しユーザーは
+      // Stripe顧客を持たないため、呼べば必ずNO_CUSTOMER(active:false)として1時間の
+      // サブスク状態キャッシュ(subcheck:*)に書き込んでしまう。このキャッシュは
+      // api/_auth.jsのauthenticate()等、ログイン後の通常リクエストとも共有している
+      // ため、ここでキャッシュした直後に契約(convert)されると、最大1時間その
+      // 事実が反映されず「契約なし」のまま扱われてしまう。お試しの保持期間は
+      // Stripeの契約内容に関係なく固定(lib/trial.jsのTRIAL_RETENTION_DAYS=30日)
+      // なので、そもそも問い合わせる必要が無い。
+      if (await isConfirmedTrialUser(email)) {
+        retentionDays = TRIAL_RETENTION_DAYS;
+        // 以降の判定(degraded・CANCELED/NO_CUSTOMER等)は不要。下の共通の更新ループへ
+        // そのまま進む(非お試しの経路と同じ、重複したcase更新コードは書かない)。
+      } else {
+        const { limits, degraded, status, lastPlanLimits } = await getSubscriptionStateCached(email);
+        if (degraded) {
+          // Stripeに聞けなかっただけで、本当に無制限とは限らない。ここで既定値(-1)を
+          // 焼き込むと「二度とアーカイブされない案件」が恒久的に残るため、ステータス
+          // 変更ごと見送って次回のcronに回す（案件は開いたままなので実害はない）。
+          console.warn(
+            `[cron/process-cases] ${email} のプランを取得できなかったため、` +
+              `自動失注を見送りました（対象 ${caseIds.length} 件）。次回のcronで再試行します。`
+          );
+          results.deferred.push(...caseIds);
+          continue;
         }
-      }
 
-      retentionDays = await resolveAutoLoseRetentionDays(
-        { status, limits, lastPlanLimits },
-        { fallbackRetentionDays: lightRetentionDaysFallback }
-      );
+        // 解約済み/顧客なしのときだけ、ライトプランの予備値を(1回だけ)取得しておく。
+        // 有効な契約者・支払い遅延中・管理者はresolveAutoLoseRetentionDays()内で
+        // state.limits.retentionDaysをそのまま使うため、ここには来ない。
+        if (status === OWNER_STATUS.CANCELED || status === OWNER_STATUS.NO_CUSTOMER) {
+          if (lightRetentionDaysFallback === null) {
+            lightRetentionDaysFallback = await getLightPlanRetentionDaysFallback();
+          }
+        }
+
+        retentionDays = await resolveAutoLoseRetentionDays(
+          { status, limits, lastPlanLimits },
+          { fallbackRetentionDays: lightRetentionDaysFallback }
+        );
+      }
     } catch (err) {
       console.error('[cron/process-cases] plan lookup failed', email, err);
       results.errors.push({ email, step: 'plan-lookup', message: err.message });
@@ -257,6 +275,24 @@ export default async function handler(req, res) {
   } catch (err) {
     console.error('[cron/process-cases] owner-deletion failed', err);
     results.errors.push({ step: 'owner-deletion', message: err.message });
+  }
+
+  // --- 3b. 無料お試し専用の削除(契約に至らなかった人、工程10) ------------
+  // ステップ3(owner-deletion)とは別の予定(TRIAL_DELETION_SCHEDULE_KEY、
+  // 起点=trial:{email}.confirmedAt)を使う。lib/ownerDeletion.jsのコメント参照。
+  try {
+    const discovered = await discoverAndScheduleTrialDeletions();
+    const processed = await processDueTrialDeletions({ now });
+    results.trialDeletion = {
+      scheduled: discovered.scheduled,
+      canceled: [...discovered.canceled, ...processed.canceled],
+      deleted: processed.deleted,
+      dryRunTargets: processed.dryRunTargets,
+      errors: [...discovered.errors, ...processed.errors],
+    };
+  } catch (err) {
+    console.error('[cron/process-cases] trial-deletion failed', err);
+    results.errors.push({ step: 'trial-deletion', message: err.message });
   }
 
   // --- 4. 未決済の申し込みで作られたStripe顧客の掃除 -------------------
@@ -415,6 +451,32 @@ export default async function handler(req, res) {
     } catch (err) {
       console.error('[cron/process-cases] 経営統計の「現在有効」SETの保険に失敗しました:', err);
       results.errors.push({ step: 'contract-status-reconcile', message: err.message });
+    }
+
+    // --- 6b. 無料お試しから契約への切り替えの保険(工程9、決定事項5・6) ---
+    // Webhook・申し込み完了の戻り先(api/trial-convert.js)が取りこぼした場合の
+    // 保険。trial:indexに登録されている(確認メール送信済み以降の)メールアドレスを
+    // 1人ずつStripeに問い合わせるのではなく、このcronが既に取得済みのcandidates
+    // (seenEmails、照明サーチの有効な契約者)と照合するだけにする(追加のStripe
+    // 往復は発生しない)。convertTrialIfEligible()はべき等なので、Webhook・
+    // 戻り先と重複して呼んでもtrial:{email}の状態・集計は1回しか変化しない。
+    results.trialConvert = { checked: 0, converted: 0, errors: [] };
+    try {
+      const trialEmails = await redis.smembers(TRIAL_INDEX_KEY);
+      for (const email of trialEmails) {
+        if (!seenEmails.has(email)) continue;
+        results.trialConvert.checked++;
+        try {
+          const record = await convertTrialIfEligible(email);
+          if (record) results.trialConvert.converted++;
+        } catch (err) {
+          console.error(`[cron/process-cases] ${email} のお試しから契約への切り替えに失敗しました:`, err);
+          results.trialConvert.errors.push({ email, step: 'trial-convert', message: err.message });
+        }
+      }
+    } catch (err) {
+      console.error('[cron/process-cases] trial:indexの取得に失敗しました:', err);
+      results.trialConvert.errors.push({ step: 'trial-convert-list', message: err.message });
     }
   } catch (err) {
     console.error('[cron/process-cases] 会員番号採番(保険)のサブスク一覧取得に失敗しました:', err);

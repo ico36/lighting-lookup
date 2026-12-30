@@ -87,6 +87,31 @@
   .delta-plus { color: var(--positive); }
   .delta-minus { color: var(--negative); }
   .delta-zero { color: var(--text2); }
+  #trial-funnel-table th, #trial-funnel-table td {
+    text-align: right;
+    padding: 6px 4px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  #trial-funnel-table th:first-child, #trial-funnel-table td:first-child {
+    text-align: left;
+  }
+  #trial-funnel-table th {
+    color: var(--text2);
+    font-weight: 600;
+  }
+  .feedback-item {
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+    line-height: 1.6;
+  }
+  .feedback-item:last-child { border-bottom: none; }
+  .feedback-item .feedback-meta {
+    color: var(--text2);
+    font-size: 12px;
+    margin-bottom: 2px;
+  }
   .bar-row {
     display: grid;
     grid-template-columns: 70px 1fr 90px;
@@ -192,6 +217,31 @@
       <p class="section-title">契約数の推移</p>
       <div class="history-chart" id="history-chart"></div>
       <div class="history-labels" id="history-labels"></div>
+    </div>
+
+    <!-- 無料お試しの月次集計(工程14)。直近6か月分、古い月→新しい月の順。
+         割合だけでなく必ず人数も並べて出す(決定事項)。 -->
+    <div class="panel" id="trial-funnel-panel" style="display:none;">
+      <p class="section-title">無料お試し(月ごと)</p>
+      <div style="overflow-x:auto;">
+        <table id="trial-funnel-table" style="width:100%;border-collapse:collapse;font-size:13px;"></table>
+      </div>
+    </div>
+
+    <!-- アンケート(工程14-2)。選択肢ごとの人数は直近6か月の合計と月別、
+         自由記入は新しい順に50件(回答した月・選択肢・本文)。本文は利用者の
+         自由入力のため必ずエスケープする(escapeHtml()、決定事項)。 -->
+    <div class="panel" id="trial-survey-reason-panel" style="display:none;">
+      <p class="section-title">アンケート：選択肢ごとの人数</p>
+      <div id="trial-survey-reason-total" style="margin-bottom:10px;font-size:13px;"></div>
+      <div style="overflow-x:auto;">
+        <table id="trial-survey-reason-table" style="width:100%;border-collapse:collapse;font-size:13px;"></table>
+      </div>
+    </div>
+
+    <div class="panel" id="trial-feedback-panel" style="display:none;">
+      <p class="section-title">アンケート：自由記入（新しい順・最大50件）</p>
+      <div id="trial-feedback-list"></div>
     </div>
 
     <div class="logout-link" onclick="logout()">ログアウト</div>
@@ -383,6 +433,126 @@ function renderHistory(data) {
     .join('');
 }
 
+// 無料お試しの月次集計(工程14)。api/stats/overview.jsのtrialFunnel(直近6か月分、
+// 古い月→新しい月の順)をそのまま表にする。割合だけでなく必ず人数も並べて出し、
+// 登録完了(confirmed)が0人の月は割合を「－」にする(conversionRateがnullのとき。
+// api/stats/overview.js経由のlib/trialStats.jsのgetTrialFunnelStats()参照)。
+function formatTrialConversionRate(conversionRate) {
+  if (conversionRate === null) return '－';
+  return `${Math.round(conversionRate * 100)}%`;
+}
+
+function renderTrialFunnel(data) {
+  const { trialFunnel } = data;
+  const panel = document.getElementById('trial-funnel-panel');
+  if (!trialFunnel || trialFunnel.length === 0) {
+    panel.style.display = 'none';
+    return;
+  }
+  panel.style.display = 'block';
+
+  const rows = trialFunnel.map((m) => `
+    <tr>
+      <td>${m.yearMonth}</td>
+      <td>${m.sent}</td>
+      <td>${m.confirmed}</td>
+      <td>${m.searched}</td>
+      <td>${m.exhausted}</td>
+      <td>${m.converted}</td>
+      <td>${formatTrialConversionRate(m.conversionRate)}</td>
+    </tr>
+  `).join('');
+
+  document.getElementById('trial-funnel-table').innerHTML = `
+    <thead>
+      <tr>
+        <th>月</th>
+        <th>確認メール</th>
+        <th>登録完了</th>
+        <th>検索1回以上</th>
+        <th>5回使い切り</th>
+        <th>契約</th>
+        <th>登録完了→契約</th>
+      </tr>
+    </thead>
+    <tbody>${rows}</tbody>
+  `;
+}
+
+// アンケート(工程14-2)。本文は利用者の自由入力のため、innerHTMLに差し込む前に
+// 必ずこれを通す(public/index.htmlのescapeHtml()と同じ考え方。このページは
+// 別の静的ファイルのため別途定義している)。
+function escapeHtml(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// lib/trialStats.jsのTRIAL_SURVEY_REASONS/TRIAL_SURVEY_REASON_LABELSと同じ並び・表記。
+const TRIAL_SURVEY_REASONS = ['price', 'accuracy', 'usage', 'other'];
+const TRIAL_SURVEY_REASON_LABELS = {
+  price: '料金が高い',
+  accuracy: '精度が不十分',
+  usage: '使う機会が少ない',
+  other: 'その他',
+};
+
+function renderTrialSurveyReasons(data) {
+  const reasonHistory = data.trialSurvey?.reasonHistory;
+  const panel = document.getElementById('trial-survey-reason-panel');
+  if (!reasonHistory || reasonHistory.byMonth.length === 0) {
+    panel.style.display = 'none';
+    return;
+  }
+  panel.style.display = 'block';
+
+  document.getElementById('trial-survey-reason-total').textContent =
+    `直近${reasonHistory.byMonth.length}か月の合計：` +
+    TRIAL_SURVEY_REASONS.map((r) => `${TRIAL_SURVEY_REASON_LABELS[r]} ${reasonHistory.total[r]}人`).join('／');
+
+  const rows = reasonHistory.byMonth.map((m) => `
+    <tr>
+      <td>${m.yearMonth}</td>
+      ${TRIAL_SURVEY_REASONS.map((r) => `<td>${m.counts[r]}</td>`).join('')}
+    </tr>
+  `).join('');
+
+  document.getElementById('trial-survey-reason-table').innerHTML = `
+    <thead>
+      <tr>
+        <th>月</th>
+        ${TRIAL_SURVEY_REASONS.map((r) => `<th>${TRIAL_SURVEY_REASON_LABELS[r]}</th>`).join('')}
+      </tr>
+    </thead>
+    <tbody>${rows}</tbody>
+  `;
+}
+
+function renderTrialFeedback(data) {
+  const recentFeedback = data.trialSurvey?.recentFeedback;
+  const panel = document.getElementById('trial-feedback-panel');
+  if (!recentFeedback || recentFeedback.length === 0) {
+    panel.style.display = 'none';
+    return;
+  }
+  panel.style.display = 'block';
+
+  document.getElementById('trial-feedback-list').innerHTML = recentFeedback.map((entry) => {
+    const reasonLabel = entry.reason ? TRIAL_SURVEY_REASON_LABELS[entry.reason] : '（選択肢の回答なし）';
+    const freeText = entry.freeText ? escapeHtml(entry.freeText) : '（自由記入なし）';
+    return `
+      <div class="feedback-item">
+        <div class="feedback-meta">${escapeHtml(entry.yearMonth)}・${escapeHtml(reasonLabel)}</div>
+        <div>${freeText}</div>
+      </div>
+    `;
+  }).join('');
+}
+
 async function loadOverview() {
   const token = getToken();
   if (!token) return;
@@ -406,6 +576,9 @@ async function loadOverview() {
     renderSummary(data);
     renderPrefectureList(data);
     renderHistory(data);
+    renderTrialFunnel(data);
+    renderTrialSurveyReasons(data);
+    renderTrialFeedback(data);
   } catch (err) {
     document.getElementById('login-email-panel').style.display = 'block';
     showError('login-email-error', '通信エラーが発生しました。もう一度お試しください');

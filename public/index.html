@@ -541,6 +541,7 @@
   }
   @keyframes spin { to { transform: rotate(360deg); } }
   .loading-text { color: var(--text2); font-size: 14px; }
+  .loading-elapsed { color: var(--text2); font-size: 12px; margin-top: 6px; }
 
   /* 残り検索回数の常時表示。通常はグレー、残り5回以下で警告色にする */
   .quota-status {
@@ -1456,6 +1457,12 @@
         style="background:none;border:none;color:var(--accent);font-size:13px;cursor:pointer;font-family:inherit;text-decoration:underline;">ログイン画面に戻る</button>
     </div>
   </div>
+  <!-- 無料お試し(工程13)。TRIAL_ENABLEDがtrueのときだけ表示する(initTrialConfig()参照)。
+       「新規お申し込み」はリンクのまま残し、こちらはボタンにして役割の違いを出す。 -->
+  <div id="trial-cta-wrap" style="display:none;margin-top:18px;">
+    <button type="button" id="trial-cta-btn" onclick="openTrialSignupModal()"
+      style="width:100%;background:none;border:2px solid var(--accent);color:var(--accent);padding:12px 20px;border-radius:8px;font-size:15px;font-weight:600;cursor:pointer;font-family:inherit;white-space:normal;line-height:1.4;">無料で試す（検索5回・カード登録なし）</button>
+  </div>
   <div style="text-align:center;margin-top:16px;">
     <button type="button" onclick="openSignupModal(document.getElementById('login-email-input').value)"
       style="background:none;border:none;color:var(--accent);font-size:13px;cursor:pointer;font-family:inherit;text-decoration:underline;">新規お申し込み</button>
@@ -1541,6 +1548,11 @@
     <div id="setup-error" style="display:none;color:var(--error);font-size:13px;margin-top:10px;"></div>
     <div style="margin-top:16px;">
       <button class="btn-primary" id="setup-save-btn" style="width:100%;" onclick="saveCompanyInfo('setup')">保存して始める</button>
+      <!-- お試し中に見積書を作ろうとして開いた場合だけ表示する(工程13修正、
+           showEstimateCompanyPrompt()参照)。真の初回設定(ログイン直後の必須入力)では
+           表示しない(「あとで」を選べてしまうと、どの画面でも自社情報なしのまま
+           進めてしまうため)。 -->
+      <button type="button" id="setup-later-btn" style="display:none;width:100%;margin-top:10px;background:none;border:1px solid var(--border);color:var(--text);padding:8px 16px;border-radius:6px;font-size:13px;cursor:pointer;font-family:inherit;" onclick="cancelEstimateCompanyPrompt()">あとで入力する</button>
     </div>
   </div>
 </div>
@@ -1548,6 +1560,12 @@
 <main id="app-main" style="display:none;">
 
   <div class="form-section-heading">■器具検索</div>
+
+  <!-- 無料お試し→申し込みから戻った直後、契約への切り替えがまだ反映されていない
+       間だけ表示する(工程13、handleTrialCheckoutReturn()参照)。 -->
+  <div id="trial-conversion-notice" style="display:none;color:var(--text);font-size:13px;margin-bottom:14px;line-height:1.6;background:var(--surface2);border-radius:var(--radius);padding:12px 14px;">
+    お申し込みの反映まで、少し時間がかかることがあります。
+  </div>
 
   <div class="input-card">
     <div class="section-label">型番で検索</div>
@@ -1564,6 +1582,25 @@
   <div id="quota-limit-notice" class="quota-limit-notice" style="display:none;">
     <div id="quota-limit-message"></div>
     <div id="quota-limit-actions" class="quota-limit-actions"></div>
+    <!-- 無料お試し・検索5回使い切り画面の任意アンケート(工程14、質問9)。
+         「プランを見る」ボタンより下に控えめに置く。答えなくても申し込みに進める。 -->
+    <div id="trial-survey-wrap" style="display:none;margin-top:16px;padding-top:14px;border-top:1px solid rgba(204,0,0,0.3);color:var(--text);font-weight:normal;">
+      <div id="trial-survey-form">
+        <div style="font-size:13px;font-weight:600;margin-bottom:8px;">よろしければ、ご意見をお聞かせください（任意）</div>
+        <div style="font-size:13px;margin-bottom:8px;">お申し込みを迷われている理由があれば、教えてください</div>
+        <div style="font-size:13px;line-height:2;margin-bottom:8px;">
+          <label style="display:block;cursor:pointer;"><input type="radio" name="trial-survey-reason" value="price"> 料金が高い</label>
+          <label style="display:block;cursor:pointer;"><input type="radio" name="trial-survey-reason" value="accuracy"> 精度が不十分</label>
+          <label style="display:block;cursor:pointer;"><input type="radio" name="trial-survey-reason" value="usage"> 使う機会が少ない</label>
+          <label style="display:block;cursor:pointer;"><input type="radio" name="trial-survey-reason" value="other"> その他</label>
+        </div>
+        <textarea id="trial-survey-free-text" maxlength="500" placeholder="自由記入（任意）" style="width:100%;min-height:70px;font-size:13px;font-family:inherit;"></textarea>
+        <div style="font-size:11px;color:var(--text2);margin-top:4px;">お名前や連絡先などの個人情報は書かないでください。</div>
+        <button type="button" id="trial-survey-submit-btn" onclick="submitTrialSurvey()"
+          style="margin-top:10px;background:none;border:1px solid var(--border);color:var(--text);padding:8px 16px;border-radius:6px;font-size:13px;cursor:pointer;font-family:inherit;">送信</button>
+      </div>
+      <div id="trial-survey-done" style="display:none;font-size:13px;">ご回答ありがとうございました。</div>
+    </div>
   </div>
 
   <div class="input-card">
@@ -1749,14 +1786,22 @@
     <div id="settings-pending-downgrade" style="display:none;"></div>
     <!-- 常時表示し、状態による出し分け(プロ契約中・解約予約中・管理者・unknown等)は
          モーダル内(get-upgrade-optionsのレスポンス)に任せる。ダウングレードボタンと
-         同じ方針(前段の調査メモ・下のダウングレードボタン参照)。 -->
-    <div style="margin-bottom:8px;">
-      <button type="button" onclick="openUpgradeModal()"
-        style="background: none; border: 1px solid var(--border); color: var(--text); padding: 8px 16px; border-radius: 6px; font-size: 13px; cursor: pointer; font-family: inherit;">プランを変更する（上位プランへ）</button>
+         同じ方針(前段の調査メモ・下のダウングレードボタン参照)。
+         お試し中(quota.plan === 'trial')はそもそも契約が無く開けないため、
+         openCompanySettings()がこの2つを隠し、代わりに#settings-trial-plan-ctaを
+         出す(工程13)。 -->
+    <div id="settings-plan-change-buttons">
+      <div style="margin-bottom:8px;">
+        <button type="button" onclick="openUpgradeModal()"
+          style="background: none; border: 1px solid var(--border); color: var(--text); padding: 8px 16px; border-radius: 6px; font-size: 13px; cursor: pointer; font-family: inherit;">プランを変更する（上位プランへ）</button>
+      </div>
+      <div style="margin-bottom:20px;">
+        <button type="button" onclick="openDowngradeModal()"
+          style="background: none; border: 1px solid var(--border); color: var(--text); padding: 8px 16px; border-radius: 6px; font-size: 13px; cursor: pointer; font-family: inherit;">プランを変更する（下位プランへ）</button>
+      </div>
     </div>
-    <div style="margin-bottom:20px;">
-      <button type="button" onclick="openDowngradeModal()"
-        style="background: none; border: 1px solid var(--border); color: var(--text); padding: 8px 16px; border-radius: 6px; font-size: 13px; cursor: pointer; font-family: inherit;">プランを変更する（下位プランへ）</button>
+    <div id="settings-trial-plan-cta" style="display:none;margin-bottom:20px;">
+      <button type="button" class="btn-primary" onclick="openSignupModalForTrialUpgrade()" style="width:100%;">プランを見る</button>
     </div>
     <div>
       <input type="text" id="settings-biz-name" class="stacked-input" placeholder="屋号・会社名（必須）" />
@@ -1838,6 +1883,7 @@
       <a href="/terms.html" target="_blank" rel="noopener">14. 利用規約</a>
       <a href="/privacy.html" target="_blank" rel="noopener">15. プライバシーポリシー</a>
       <a href="/tokushoho.html" target="_blank" rel="noopener">16. 特定商取引法に基づく表記</a>
+      <a href="javascript:void(0)" onclick="scrollToHelpSection('help-sec-17')">17. 無料お試しについて</a>
     </div>
     <div class="help-content">
       <div class="help-section" id="help-sec-1">
@@ -1920,6 +1966,14 @@
              呼ばれた場合だけ出す(アップグレードモーダルの支払い方法更新からは出さない)。 -->
         <button type="button" id="cancel-subscription-signup-cta" onclick="openSignupModal()"
           style="display:none; background: none; border: 1px solid var(--border); color: var(--text); padding: 8px 16px; border-radius: 6px; font-size: 13px; cursor: pointer; font-family: inherit; margin-top: 8px;">申し込みはこちら</button>
+      </div>
+      <!-- 既存の1〜16の番号・アンカーは変えず、末尾に追加する(工程15)。 -->
+      <div class="help-section" id="help-sec-17">
+        <div class="help-section-title">17. 無料お試しについて</div>
+        <p>無料お試しでは、検索（型番または写真）を5回、後継品・互換品の詳細調査を5回まで、カード登録なしでご利用いただけます。保存できる案件数・保存期間はライトプランと同じです。</p>
+        <p>5回を使い切った後も、それまでに保存した案件・見積書はそのままご覧いただけます。続けてご利用になるには、プランへのお申し込みが必要です。</p>
+        <p>お試し中に入力した自社情報・パスワード・保存済みの案件は、同じメールアドレスでプランにお申し込みいただくと、そのまま引き継がれます。検索回数は、お申し込み後のプランの回数から新しく数え直されます（お試し中の残り回数の繰り越しはありません）。</p>
+        <p>無料お試しは、1つのメールアドレスにつき1回までご利用いただけます。過去に照明サーチをご契約いただいたことのある方は対象外です。</p>
       </div>
     </div>
   </div>
@@ -2123,6 +2177,31 @@
 
     <!-- 2. 確認。実際に課金する前に必ずここを通す -->
     <div id="signup-step-confirm" style="display:none;"></div>
+  </div>
+</div>
+
+<!-- 無料お試し登録(工程13)。入力はメールアドレスだけで、確認メールのリンクから
+     パスワードを設定するとそのままお試しが始まる(api/trial-signup.js)。契約・
+     お試しの有無に関わらず応答は常に同じ文面を表示する(アカウントの状態が
+     外部から推測できないようにするための仕様。api/trial-signup.jsのコメント参照)。 -->
+<div class="modal-overlay" id="trial-signup-overlay" onclick="if(event.target===this) closeTrialSignupModal()">
+  <div class="modal-sheet">
+    <img src="/favicon.svg" alt="照明サーチ" class="brand-icon-lg">
+    <div class="modal-header">
+      <div class="modal-title">無料でお試し</div>
+      <button class="modal-close" onclick="closeTrialSignupModal()">✕</button>
+    </div>
+    <p style="font-size:13px;color:var(--text2);margin-bottom:14px;line-height:1.7;">
+      型番検索5回・カード登録なしでお試しいただけます。メールアドレスをご入力ください。
+    </p>
+    <div id="trial-signup-form">
+      <input type="email" id="trial-signup-email-input" placeholder="メールアドレス" style="width:100%;margin-bottom:14px;" />
+      <div id="trial-signup-error" style="display:none;color:var(--error);font-size:13px;margin-bottom:10px;"></div>
+      <button type="button" class="btn-primary" id="trial-signup-submit-btn" onclick="submitTrialSignup()" style="width:100%;">確認メールを送る</button>
+    </div>
+    <div id="trial-signup-sent-message" style="display:none;color:var(--text);font-size:13px;line-height:1.7;">
+      確認メールを送りました。メールのリンクからパスワードを設定すると、お試しを始められます。届かないときは、迷惑メールのフォルダもご確認ください。
+    </div>
   </div>
 </div>
 
@@ -2803,6 +2882,29 @@ function renderQuota() {
     return;
   }
 
+  // 無料お試し中(quota.plan === 'trial')は、契約者向けの「○月○日リセット」
+  // (請求期間が無いため出せない)・回数2倍キャンペーンとは別の専用表示にする(工程13)。
+  if (quota.plan === 'trial') {
+    statusEl.innerHTML = `無料お試し中　検索 残り${remaining}回`;
+    statusEl.classList.toggle('is-low', remaining > 0 && remaining <= QUOTA_LOW_THRESHOLD);
+    statusEl.classList.toggle('is-empty', remaining === 0);
+    statusEl.style.display = 'block';
+
+    if (remaining === 0) {
+      messageEl.textContent =
+        '無料お試しの検索5回を使い切りました。続けて検索するには、プランのお申し込みが必要です。保存した案件と見積書は、このままご覧いただけます。';
+      renderUpgradeCta('quota-limit-actions');
+      noticeEl.style.display = 'block';
+      maybeShowTrialSurvey(); // 任意アンケート(工程14)。未回答の場合だけ出す。
+    } else {
+      noticeEl.style.display = 'none';
+      document.getElementById('trial-survey-wrap').style.display = 'none';
+    }
+
+    applyQuotaToSearchButton();
+    return;
+  }
+
   const resetLabel = Number.isFinite(quota.resetAt)
     ? `（${formatDateJa(quota.resetAt)}リセット）`
     : '';
@@ -2856,6 +2958,14 @@ function applyQuotaToSearchButton() {
 function renderUpgradeCta(containerId) {
   const el = document.getElementById(containerId);
   if (!el) return;
+  // お試し中(quota.plan === 'trial')はそもそも契約が無く、get-upgrade-options
+  // (アップグレードモーダル)を開けない。新規お申し込みと同じ画面を「プランを見る」
+  // として出す(工程13、openSignupModalForTrialUpgrade()参照)。
+  if (quota?.plan === 'trial') {
+    el.innerHTML =
+      '<button type="button" class="upgrade-cta" onclick="openSignupModalForTrialUpgrade()">プランを見る</button>';
+    return;
+  }
   el.innerHTML =
     '<button type="button" class="upgrade-cta" onclick="openUpgradeModal()">プランをアップグレード</button>';
 }
@@ -3816,6 +3926,211 @@ function showDowngradeDone(data) {
   document.getElementById('downgrade-step-done').style.display = 'block';
 }
 
+// ===== 無料お試し(工程13) =====
+//
+// ログイン画面の「無料で試す」ボタンの表示可否と、?trialで直接開いたときの案内を
+// 出し分けるため、api/trial-config.js(認証不要・個人情報を含まない公開エンドポイント)
+// からTRIAL_ENABLEDの状態を取得する。取得できなかった場合は出さない側に倒す
+// (安全側。受付停止中なのに誤ってボタンを出す方が実害が大きいため)。
+let trialEnabled = false;
+
+// お試し中の利用者が申し込み(Stripe Checkout)から戻ってきた(?checkout=success)
+// ことを示すフラグ。DOMContentLoaded内でcheckCompanyAndRoute()より先に立ち、
+// メイン画面の表示が終わってからhandleTrialCheckoutReturn()を呼ぶ(下のDOMContentLoaded参照)。
+let pendingTrialCheckoutReturn = false;
+
+async function initTrialConfig() {
+  try {
+    const response = await fetch('/api/trial-config');
+    if (response.ok) {
+      const data = await response.json();
+      trialEnabled = data.trialEnabled === true;
+    }
+  } catch (err) {
+    trialEnabled = false;
+  }
+  const ctaWrap = document.getElementById('trial-cta-wrap');
+  if (ctaWrap) ctaWrap.style.display = trialEnabled ? 'block' : 'none';
+}
+
+function openTrialSignupModal() {
+  document.getElementById('trial-signup-email-input').value = '';
+  hideError(document.getElementById('trial-signup-error'));
+  document.getElementById('trial-signup-form').style.display = 'block';
+  document.getElementById('trial-signup-sent-message').style.display = 'none';
+  document.getElementById('trial-signup-overlay').classList.add('open');
+}
+
+function closeTrialSignupModal() {
+  document.getElementById('trial-signup-overlay').classList.remove('open');
+}
+
+// メールアドレスを送信するとapi/trial-signup.jsを叩く。応答は契約・お試しの
+// 有無に関わらず常に同じ(200)なので、成功時の表示文言は常に固定にする
+// (アカウントの状態が外部から推測できないようにするための仕様)。
+async function submitTrialSignup() {
+  const emailInput = document.getElementById('trial-signup-email-input');
+  const email = emailInput.value.trim();
+  const errorEl = document.getElementById('trial-signup-error');
+  const btn = document.getElementById('trial-signup-submit-btn');
+  hideError(errorEl);
+
+  if (!email || !emailInput.checkValidity()) {
+    showError(errorEl, 'メールアドレスを正しく入力してください');
+    return;
+  }
+
+  await withButtonGuard(btn, async () => {
+    try {
+      const response = await fetch('/api/trial-signup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      });
+      const data = await response.json();
+
+      if (!response.ok) {
+        showError(errorEl, data.message || data.error || '送信に失敗しました。もう一度お試しください。');
+        return;
+      }
+
+      document.getElementById('trial-signup-form').style.display = 'none';
+      document.getElementById('trial-signup-sent-message').style.display = 'block';
+    } catch (err) {
+      showError(errorEl, '通信エラーが発生しました。もう一度お試しください。');
+    }
+  });
+}
+
+// セッショントークン(createSessionToken()が組み立てる「email:issuedAt:expiresAt:
+// signature」をbase64urlエンコードしたもの、api/_auth.js参照)からメールアドレスだけを
+// 取り出す。署名検証はせず表示用の取り出しに限定する(お試し中の利用者が「プランを
+// 見る」を押した際、新規お申し込みモーダルのメール欄にあらかじめ入力しておくための
+// 利便性目的。改ざんされていても実害はなく、入力欄は本人がその場で編集できる)。
+function getSessionEmail() {
+  const token = getSessionToken();
+  if (!token) return '';
+  try {
+    const padding = '='.repeat((4 - (token.length % 4)) % 4);
+    const base64 = (token + padding).replace(/-/g, '+').replace(/_/g, '/');
+    return atob(base64).split(':')[0] || '';
+  } catch (err) {
+    return '';
+  }
+}
+
+// お試し中の利用者が「プランを見る」を押したときの入口。新規お申し込みモーダルを
+// そのまま使い回す(決定事項:お試し後に契約した人も「新規」として早期割引・回数2倍の
+// 対象になるため、画面も新規申し込みと同じでよい)。メールアドレスと、既に保存済みの
+// 社名(companyInfo、あれば)を初期値にする(申し込み画面の入力項目は増やさない)。
+function openSignupModalForTrialUpgrade() {
+  openSignupModal(getSessionEmail(), companyInfo?.name || '');
+}
+
+// お試し中の利用者が申し込み(Stripe Checkout)から戻ってきたときに呼ぶ
+// (DOMContentLoaded、checkCompanyAndRoute()でメイン画面を表示した後)。
+// api/trial-convert.jsを叩いて照明サーチの有効な契約をその場で確かめ、
+// 確認できればプラン・残り回数の表示を最新化する。Webhookがまだ届いていない等で
+// 確認できない場合は「反映まで少し時間がかかることがあります」を表示し、
+// 数回だけ自動で確認し直す(決定事項)。
+async function handleTrialCheckoutReturn() {
+  const MAX_ATTEMPTS = 5;
+  const RETRY_DELAY_MS = 3000;
+  const noticeEl = document.getElementById('trial-conversion-notice');
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      const response = await authFetch('/api/trial-convert', { method: 'POST' });
+      if (response.status === 401) {
+        handleSessionExpired();
+        return;
+      }
+      if (response.ok) {
+        const data = await response.json();
+        if (data.converted) {
+          if (noticeEl) noticeEl.style.display = 'none';
+          // checkCompanyAndRoute()をもう一度呼び、プラン・残り回数を最新化する
+          // だけでなく、契約への切り替え後にtrial以外になったことで、自社情報が
+          // 未入力のままなら今の必須の入力画面(showCompanySetupGate())がここで
+          // 初めて出るようにする(工程13修正、決定事項:未入力のまま契約した人には
+          // 契約への切り替え後に出す)。
+          await checkCompanyAndRoute();
+          return;
+        }
+      }
+    } catch (err) {
+      // 通信エラー。下のリトライに任せる。
+    }
+
+    if (attempt === 1 && noticeEl) {
+      noticeEl.style.display = 'block';
+    }
+    if (attempt < MAX_ATTEMPTS) {
+      await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+    }
+  }
+  // 上限まで試したが反映されなかった。通知は出したままにする
+  // (Webhook・日次cronがいずれ反映するため、利用者が後で開き直せば最新の状態が見える)。
+}
+
+// ===== 無料お試しの任意アンケート(工程14、質問9) =====
+//
+// 検索5回使い切り画面(renderQuota()のtrial分岐、remaining===0)にだけ出す。
+// 同じ人には再び出さない(api/trial-survey.jsのGETで既に回答済みかどうかを確認)。
+// 一度確認できたら以後は再フェッチしない(trialSurveyStatus)。
+
+let trialSurveyStatus = null; // null=未確認, 'pending'=表示可, 'answered'=表示しない
+
+async function maybeShowTrialSurvey() {
+  const wrap = document.getElementById('trial-survey-wrap');
+  if (!wrap) return;
+
+  if (trialSurveyStatus === null) {
+    try {
+      const response = await authFetch('/api/trial-survey');
+      if (response.ok) {
+        const data = await response.json();
+        trialSurveyStatus = data.answered ? 'answered' : 'pending';
+      }
+    } catch (err) {
+      return; // 控えめな任意機能のため、取得できなければ静かに諦める(エラー表示しない)。
+    }
+  }
+
+  if (trialSurveyStatus !== 'pending') {
+    wrap.style.display = 'none';
+    return;
+  }
+
+  document.getElementById('trial-survey-form').style.display = 'block';
+  document.getElementById('trial-survey-done').style.display = 'none';
+  wrap.style.display = 'block';
+}
+
+async function submitTrialSurvey() {
+  const reason = document.querySelector('input[name="trial-survey-reason"]:checked')?.value || null;
+  const freeText = document.getElementById('trial-survey-free-text').value;
+  const btn = document.getElementById('trial-survey-submit-btn');
+
+  await withButtonGuard(btn, async () => {
+    try {
+      const response = await authFetch('/api/trial-survey', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason, freeText }),
+      });
+      if (response.ok) {
+        trialSurveyStatus = 'answered';
+        document.getElementById('trial-survey-form').style.display = 'none';
+        document.getElementById('trial-survey-done').style.display = 'block';
+      }
+      // 失敗してもエラー表示はしない(任意のアンケートのため、検索結果の確認を妨げない)。
+    } catch (err) {
+      // 通信エラーも同様に静かに諦める。
+    }
+  });
+}
+
 // ===== 新規お申し込み(未契約者向け) =====
 //
 // ログイン画面からのみ開く。未契約のためセッションを持てず、fetch()はauthFetch()を
@@ -3837,9 +4152,14 @@ let signupPlansLoading = false;
 // 最新のものだけを反映する。
 let signupPlansRequestSeq = 0;
 
-function openSignupModal(prefillEmail = '') {
+// prefillCompanyName(工程13): お試し中の利用者が「プランを見る」から開いた場合に、
+// 既に保存済みの社名を初期値として入れる(openSignupModalForTrialUpgrade()参照)。
+// それ以外(ログイン画面からの新規お申し込み)は常に空のまま(resetSignupModal()の
+// 既定どおり)。
+function openSignupModal(prefillEmail = '', prefillCompanyName = '') {
   resetSignupModal();
   document.getElementById('signup-email-input').value = prefillEmail || '';
+  document.getElementById('signup-company-input').value = prefillCompanyName || '';
   updateSignupEmailHint();
   document.getElementById('signup-overlay').classList.add('open');
   loadSignupPlans();
@@ -4239,9 +4559,14 @@ async function checkCompanyAndRoute() {
     refreshCartCase();
     refreshAnnouncementsDot();
 
+    // お試し中(data.quota?.plan === 'trial')は、自社情報が未入力でもここでは
+    // 止めない。見積書を作る3つの入口(showEstimateForm()参照)で初めて入力を求める。
+    // 契約した後(trial以外になった後)は、この分岐を通らなくなるため従来どおり
+    // ここで止まる(handleTrialCheckoutReturn()がcheckCompanyAndRoute()を呼び直す
+    // ことで、契約への切り替え後にも同じ判定がかかる)。
     if (!data.tosAccepted) {
       showTosGate();
-    } else if (isCompanyInfoMissingRequiredFields(companyInfo)) {
+    } else if (data.quota?.plan !== 'trial' && isCompanyInfoMissingRequiredFields(companyInfo)) {
       showCompanySetupGate();
     } else {
       document.getElementById('tos-gate').style.display = 'none';
@@ -4307,16 +4632,14 @@ function isCompanyInfoMissingRequiredFields(info) {
   return !info || !info.postalCode || !info.prefecture || !info.addressLine;
 }
 
-function showCompanySetupGate() {
-  document.getElementById('app-main').style.display = 'none';
-  document.getElementById('tos-gate').style.display = 'none';
-  document.getElementById('company-setup-gate').style.display = 'block';
-
-  // 住所必須化より前に登録した既存アカウントがここに戻された場合、既に保存済みの
-  // 社名・電話番号・登録番号・ロゴを空欄に戻すと再入力の手間と「消えた」という
-  // 誤解を招くため、companyInfoがあれば事前入力する(真の初回はcompanyInfoがnullなので
-  // 全欄が空のまま)。社名だけは、真の初回でもcompanySignupSuggestedName(申し込み時に
-  // 入力した社名)があればそれを初期値にする(二度入力を防ぐ)。
+// showCompanySetupGate()(ログイン直後の必須入力)・showEstimateCompanyPrompt()
+// (お試し中に見積書を作ろうとした時の入力、下記)の両方で使う入力欄の初期値設定。
+// 住所必須化より前に登録した既存アカウントがここに戻された場合、既に保存済みの
+// 社名・電話番号・登録番号・ロゴを空欄に戻すと再入力の手間と「消えた」という
+// 誤解を招くため、companyInfoがあれば事前入力する(真の初回はcompanyInfoがnullなので
+// 全欄が空のまま)。社名だけは、真の初回でもcompanySignupSuggestedName(申し込み時に
+// 入力した社名)があればそれを初期値にする(二度入力を防ぐ)。
+function prefillCompanySetupForm() {
   document.getElementById('setup-biz-name').value = companyInfo?.name || companySignupSuggestedName || '';
   document.getElementById('setup-biz-tel').value = companyInfo?.tel || '';
   document.getElementById('setup-biz-license').value = companyInfo?.license || '';
@@ -4328,6 +4651,41 @@ function showCompanySetupGate() {
   renderLogoPreview('setup');
 
   document.getElementById('setup-address-notice').style.display = companyInfo ? 'block' : 'none';
+}
+
+function showCompanySetupGate() {
+  document.getElementById('app-main').style.display = 'none';
+  document.getElementById('tos-gate').style.display = 'none';
+  document.getElementById('company-setup-gate').style.display = 'block';
+  prefillCompanySetupForm();
+}
+
+// お試し中に見積書を作る3つの入口(showEstimateForm()参照)で、自社情報が未入力の
+// ときに呼ぶ。ログイン直後の必須入力(showCompanySetupGate())と同じ画面・同じ
+// 入力欄を再利用するが、「あとで入力する」で元の画面(app-main)に戻れる点と、
+// 保存後にそのまま見積書の作成へ進む点が異なる。pendingCompanySetupActionに
+// 'estimate'を立てておき、saveCompanyInfo()の保存成功時にこの値を見て分岐する。
+let pendingCompanySetupAction = null;
+
+function showEstimateCompanyPrompt() {
+  pendingCompanySetupAction = 'estimate';
+  document.getElementById('setup-save-btn').textContent = '保存して見積書の作成へ進む';
+  document.getElementById('setup-later-btn').style.display = 'block';
+  document.getElementById('app-main').style.display = 'none';
+  document.getElementById('tos-gate').style.display = 'none';
+  document.getElementById('company-setup-gate').style.display = 'block';
+  prefillCompanySetupForm();
+}
+
+// 「あとで入力する」。カート・入力中の検索内容等はこの関数では一切触れない
+// (company-setup-gateをdisplay:noneに戻すだけで、app-main配下のDOM・状態は
+// 表示/非表示の切り替えの間ずっと保持されているため)。
+function cancelEstimateCompanyPrompt() {
+  pendingCompanySetupAction = null;
+  document.getElementById('setup-save-btn').textContent = '保存して始める';
+  document.getElementById('setup-later-btn').style.display = 'none';
+  document.getElementById('company-setup-gate').style.display = 'none';
+  document.getElementById('app-main').style.display = 'block';
 }
 
 function openCompanySettings() {
@@ -4342,9 +4700,33 @@ function openCompanySettings() {
   renderLogoPreview('settings');
   document.getElementById('settings-error').style.display = 'none';
   document.getElementById('company-settings-overlay').classList.add('open');
-  refreshSettingsPendingDowngrade();
+
+  // お試し中(quota.plan === 'trial')はそもそも契約が無く、get-downgrade-options
+  // (Stripeの契約照会)を呼んでも意味が無いため呼ばない。「無料お試し中」の表示と
+  // 「プランを見る」ボタンに差し替える(工程13)。
+  const isTrial = quota?.plan === 'trial';
+  document.getElementById('settings-plan-change-buttons').style.display = isTrial ? 'none' : '';
+  document.getElementById('settings-trial-plan-cta').style.display = isTrial ? 'block' : 'none';
+  if (isTrial) {
+    renderSettingsTrialPlanSection();
+  } else {
+    refreshSettingsPendingDowngrade();
+  }
   refreshSettingsMemberNo();
   refreshSettingsPasskeys();
+}
+
+// 設定画面の「契約プラン」欄(お試し中)。renderCurrentPlanInto()と同じ見た目の
+// ブロックに差し替え、次回更新日・月額等(契約が無いため出せない項目)は出さない。
+function renderSettingsTrialPlanSection() {
+  document.getElementById('settings-current-plan').innerHTML = `
+    <div style="font-size:13px;color:var(--text2);line-height:1.8;margin-bottom:12px;">
+      現在のプラン：無料お試し中
+    </div>
+  `;
+  document.getElementById('settings-current-plan').style.display = 'block';
+  document.getElementById('settings-pending-downgrade').style.display = 'none';
+  document.getElementById('settings-pending-downgrade').innerHTML = '';
 }
 
 function closeCompanySettings() {
@@ -5230,6 +5612,15 @@ async function saveCompanyInfo(scope) {
       if (scope === 'setup') {
         document.getElementById('company-setup-gate').style.display = 'none';
         document.getElementById('app-main').style.display = 'block';
+        // お試し中に見積書の入口から来た場合は、保存後そのまま見積書の作成へ進む
+        // (showEstimateCompanyPrompt()参照)。それ以外(ログイン直後の必須入力)は
+        // app-mainを表示するだけの従来どおりの動作にする。
+        if (pendingCompanySetupAction === 'estimate') {
+          pendingCompanySetupAction = null;
+          document.getElementById('setup-save-btn').textContent = '保存して始める';
+          document.getElementById('setup-later-btn').style.display = 'none';
+          showEstimateForm();
+        }
       } else {
         closeCompanySettings();
       }
@@ -6983,22 +7374,52 @@ function isInAppBrowser() {
   return noGetUserMedia || inAppUaPattern.test(navigator.userAgent);
 }
 
-window.addEventListener('DOMContentLoaded', () => {
+window.addEventListener('DOMContentLoaded', async () => {
   const urlParams = new URLSearchParams(window.location.search);
+
+  // 「無料で試す」ボタンの表示可否・?trialの案内分岐に使う(工程13)。
+  // 以降のログイン画面/?trial分岐より前に済ませておく。
+  await initTrialConfig();
 
   // パスワード設定・再設定リンク(?reset_token=、lib/passwordResetMail.jsの
   // buildPasswordResetUrl()が組み立てるURL)。あれば最優先でこちらを処理し、
   // 既存セッションがあっても自動ログイン(checkCompanyAndRoute())へは進ませない
   // (リンクを開いた利用者の意図は常にパスワードの設定・再設定のため)。
   const resetToken = urlParams.get('reset_token');
+  const hasSession = !!getSessionToken();
   if (resetToken) {
     showResetPasswordGate(resetToken);
-  } else if (getSessionToken()) {
-    checkCompanyAndRoute();
+  } else if (hasSession) {
+    // 申し込み(Stripe Checkout)から戻ってきた直後(?checkout=success)で、かつ
+    // ログイン済み(=お試し中だった利用者)の場合だけ、メイン画面の表示後に
+    // 契約への切り替えを確認する(下のcheckoutParam分岐でpendingTrialCheckoutReturnを
+    // 立てる。工程13)。
+    checkCompanyAndRoute().then(() => {
+      if (pendingTrialCheckoutReturn) {
+        pendingTrialCheckoutReturn = false;
+        handleTrialCheckoutReturn();
+      }
+    });
   } else {
     // ログイン画面を表示する場合だけ、メール欄のconditional UI(パスキー候補)を
     // 有効にする(対応ブラウザのみ、startPasskeyConditionalLogin()内で判定)。
     startPasskeyConditionalLogin();
+  }
+
+  // ?trial: HPから直接、無料お試しの登録画面を開く(工程13)。ログイン済みの場合は
+  // 何もしない(既にお試し中か契約中のため、この導線は意味を持たない)。
+  if (urlParams.has('trial') && !hasSession) {
+    if (trialEnabled) {
+      openTrialSignupModal();
+    } else {
+      const loginInfoEl = document.getElementById('login-info');
+      loginInfoEl.textContent = '無料お試しの受付は、現在停止しています。';
+      loginInfoEl.style.display = 'block';
+    }
+    urlParams.delete('trial');
+    const remaining = urlParams.toString();
+    const cleanUrl = window.location.pathname + (remaining ? `?${remaining}` : '');
+    window.history.replaceState({}, '', cleanUrl);
   }
 
   // ?helpパラメータ(値を問わない)でヘルプモーダルを開く。ログイン前でも開ける
@@ -7025,15 +7446,29 @@ window.addEventListener('DOMContentLoaded', () => {
 
   // 新規申し込み(Stripe Checkout)から戻ってきたときの案内。送り元は
   // api/checkout.js の handleCreateCheckout の success_url/cancel_url
-  // （?checkout=success / ?checkout=cancel）。未契約なのでログイン画面のまま
-  // #login-info に表示する（?help=cancelと同じURL整理のやり方）。
+  // （?checkout=success / ?checkout=cancel）。
+  //
+  // 【ログイン中(hasSession)の場合を分ける(工程13)】お試し中の利用者が「プランを
+  // 見る」から申し込んだ場合、セッション(localStorageのトークン)はCheckoutへの
+  // 外部遷移をまたいで残るため、戻ってきた時点でまだログイン済みのままになる。
+  // この場合は#login-infoに案内を出さず(ログイン画面には進まないため)、
+  // pendingTrialCheckoutReturnを立てて、上のcheckCompanyAndRoute().then()から
+  // handleTrialCheckoutReturn()を呼ぶ(メイン画面が表示されてから契約への
+  // 切り替えを確認する)。未ログイン(通常の新規申し込み)は従来どおり
+  // #login-infoに表示する。
   const checkoutParam = urlParams.get('checkout');
   if (checkoutParam === 'success' || checkoutParam === 'cancel') {
-    const loginInfoEl = document.getElementById('login-info');
-    loginInfoEl.textContent = checkoutParam === 'success'
-      ? 'お申し込みありがとうございます。登録したメールアドレスでログインしてください。'
-      : 'お申し込みをキャンセルしました。まだ何も課金されていません。';
-    loginInfoEl.style.display = 'block';
+    if (hasSession) {
+      if (checkoutParam === 'success') {
+        pendingTrialCheckoutReturn = true;
+      }
+    } else {
+      const loginInfoEl = document.getElementById('login-info');
+      loginInfoEl.textContent = checkoutParam === 'success'
+        ? 'お申し込みありがとうございます。登録したメールアドレスでログインしてください。'
+        : 'お申し込みをキャンセルしました。まだ何も課金されていません。';
+      loginInfoEl.style.display = 'block';
+    }
 
     urlParams.delete('checkout');
     const remaining = urlParams.toString();
@@ -7285,6 +7720,45 @@ function useCapturedPhoto() {
 
 window.addEventListener('pagehide', stopCameraStream);
 
+// 検索が「画面に結果が届かなかった」形で失敗し、かつサーバー側で回数が戻った
+// ことを確認できない場合の文言(確認できた場合はapi/analyze.jsが返すdata.message
+// を使う。「回数は減っていません」の有無の基準はapi/analyze.jsのコメント参照)。
+const SEARCH_FAILURE_MESSAGE_BASE = '検索に時間がかかり、結果を取得できませんでした。もう一度お試しください。';
+// 詳細調査(openDetailModal())版。考え方はSEARCH_FAILURE_MESSAGE_BASEと同じ
+// (api/product-detail.jsのdetailFailureBody()参照)。
+const DETAIL_FAILURE_MESSAGE_BASE = '詳細情報の取得に時間がかかり、結果を取得できませんでした。もう一度お試しください。';
+
+// 検索中・詳細調査中に表示する「通常○〜○秒ほどかかります」の目安秒数。
+// Previewでの実測(FSS8-321、プロンプトキャッシュ導入後)で38〜42秒程度だった
+// ことに基づく値(2026-12-30時点。型番検索・写真検索で傾向が異なる場合は
+// 大きい方に寄せる)。実際の処理(Web検索の回数・pause_turnの継続・やり直しの
+// 有無)によって変動するため、固定の「○○を確認中」といった段階表示はしない
+// (経過秒数と目安だけを示す)。
+const SEARCH_ELAPSED_TIME_HINT = { lowSeconds: 30, highSeconds: 60 };
+const DETAIL_ELAPSED_TIME_HINT = { lowSeconds: 15, highSeconds: 35 };
+const ELAPSED_TIME_EXTENDED_TEXT = '詳しく調べています。もう少しお待ちください';
+
+/**
+ * 経過秒数と「通常○〜○秒ほどかかります」をtargetElに表示し続け、highSecondsを
+ * 超えたらELAPSED_TIME_EXTENDED_TEXTに切り替える。1秒ごとに更新するだけで、
+ * 実際の処理と対応しない段階表示(「○○を確認中」等)は一切出さない。
+ * 戻り値(停止関数)を呼ぶまで更新を続ける。targetElがnull(要素が無い)の場合は
+ * 何もしない(呼び出し側で存在チェックを省けるようにするため)。
+ */
+function startElapsedTimer(targetEl, { lowSeconds, highSeconds }) {
+  if (!targetEl) return () => {};
+  const startedAt = Date.now();
+  const update = () => {
+    const elapsedSeconds = Math.floor((Date.now() - startedAt) / 1000);
+    targetEl.textContent = elapsedSeconds > highSeconds
+      ? `${ELAPSED_TIME_EXTENDED_TEXT}（経過${elapsedSeconds}秒）`
+      : `経過${elapsedSeconds}秒・通常${lowSeconds}〜${highSeconds}秒ほどかかります`;
+  };
+  update();
+  const intervalId = setInterval(update, 1000);
+  return () => clearInterval(intervalId);
+}
+
 async function fetchWithRetry(url, options, maxRetries = 3) {
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
@@ -7324,10 +7798,13 @@ async function doSearch() {
       <div class="loading-wrap">
         <div class="spinner"></div>
         <div class="loading-text">AIが後継器を調査中...</div>
+        <div class="loading-elapsed"></div>
       </div>
     </div>
   `;
   resultContent.scrollIntoView({ behavior: 'smooth', block: 'center' });
+
+  const stopElapsedTimer = startElapsedTimer(resultContent.querySelector('.loading-elapsed'), SEARCH_ELAPSED_TIME_HINT);
 
   await withButtonGuard(btn, async () => {
     try {
@@ -7339,15 +7816,39 @@ async function doSearch() {
       const imagesToSend = uploadedImages.map(img => img.base64);
       const hadImages = imagesToSend.length > 0;
 
-      const response = await fetchWithRetry('/api/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          modelNum,
-          note,
-          images: imagesToSend
-        })
-      });
+      // この検索操作1回につき1つ生成し、通信が切れてfetchWithRetry()が再送しても
+      // 同じIDを使い続ける(同じbodyを使い回すため)。サーバー(api/analyze.js・
+      // lib/requestDedup.js)はこのIDをもとに、同じ検索を二重に数えない。
+      const requestId = crypto.randomUUID();
+      const body = JSON.stringify({ modelNum, note, images: imagesToSend, requestId });
+
+      let response;
+      // サーバーが「処理中(202)」を返した場合、新たに検索をやり直すのではなく、
+      // 少し待って同じrequestId(同じbody)で確認し直す(lib/requestDedup.jsの
+      // in_progress待ちに対応する画面側)。待っても終わらない場合はこちらで
+      // 諦める(3秒×40回=120秒。api/analyze.jsのTOTAL_TIME_BUDGET_MSと揃える)。
+      const MAX_PROCESSING_CHECKS = 40;
+      for (let check = 0; ; check++) {
+        try {
+          response = await fetchWithRetry('/api/analyze', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body
+          });
+        } catch {
+          // fetch自体が例外を投げた(通信が切れた等)。サーバーから応答を
+          // 受け取れていないため、回数が戻ったかどうかはここでは確認できない
+          // (「回数は減っていません」は出さない。SEARCH_FAILURE_MESSAGE_BASE参照)。
+          throw new Error(SEARCH_FAILURE_MESSAGE_BASE);
+        }
+        if (response.status !== 202) break;
+        if (check >= MAX_PROCESSING_CHECKS) {
+          throw new Error(SEARCH_FAILURE_MESSAGE_BASE);
+        }
+        const loadingText = document.querySelector('.loading-text');
+        if (loadingText) loadingText.textContent = 'AIが後継器を調査中...';
+        await new Promise(r => setTimeout(r, 3000));
+      }
 
       const data = await response.json();
 
@@ -7365,7 +7866,37 @@ async function doSearch() {
           document.getElementById('quota-limit-notice').scrollIntoView({ behavior: 'smooth', block: 'center' });
           return;
         }
-        throw new Error(data.error || 'サーバーエラーが発生しました');
+        // 無料お試し・個人の上限到達(検索5回)。renderQuota()のtrial分岐が
+        // remaining===0用の文言とボタンを出すため、ここではupdateQuota()するだけでよい。
+        if (response.status === 429 && data.error === 'trial_limit_exceeded') {
+          updateQuota(data.quota);
+          resultArea.style.display = 'none';
+          resultContent.innerHTML = '';
+          document.getElementById('quota-limit-notice').scrollIntoView({ behavior: 'smooth', block: 'center' });
+          return;
+        }
+        // 無料お試し・全体(1日)の上限到達。個人の残りは減っていない(決定事項)ため、
+        // renderQuota()のremaining===0分岐(個人の上限)とは別の専用文言をここで出す。
+        if (response.status === 429 && data.error === 'trial_daily_limit_exceeded') {
+          updateQuota(data.quota);
+          resultArea.style.display = 'none';
+          resultContent.innerHTML = '';
+          document.getElementById('quota-limit-message').textContent = data.message;
+          document.getElementById('quota-limit-actions').innerHTML = '';
+          document.getElementById('quota-limit-notice').style.display = 'block';
+          document.getElementById('quota-limit-notice').scrollIntoView({ behavior: 'smooth', block: 'center' });
+          return;
+        }
+        // 無料お試し・回数を確認できない(障害時はフェイルクローズする方針のため止める)。
+        if (response.status === 503 && data.error === 'trial_quota_unavailable') {
+          throw new Error('ただいま回数を確認できません。時間をおいて、もう一度お試しください。');
+        }
+        // サーバー側で「使える結果が返せなかった」と判断した場合(タイムアウト・
+        // Anthropicのエラー・応答が完結していなかった場合)。サーバーは必ず回数を
+        // 戻してからこの形で返す(api/analyze.jsのbuildSearchFailureBody()参照、
+        // quotaReverted: trueが必ず付く)ため、表示上の残り回数もここで戻す。
+        if (data.quota) updateQuota(data.quota);
+        throw new Error(data.message || data.error || 'サーバーエラーが発生しました');
       }
 
       updateQuota(data.quota);
@@ -7375,7 +7906,10 @@ async function doSearch() {
       try {
         result = extractJSON(raw);
       } catch {
-        throw new Error('AI応答の解析に失敗しました。もう一度お試しください。');
+        // ここに来る時点でサーバーは200(成功)を返しており、回数は戻って
+        // いない。サーバー側の検証(lib/anthropicResult.js)と同じアルゴリズムの
+        // はずなので通常は発生しないが、万一の食い違いに備えて残す。
+        throw new Error(SEARCH_FAILURE_MESSAGE_BASE);
       }
       result._hadImages = hadImages; // lastResult._candidatesと同じ、クライアント側で付加する情報
 
@@ -7399,6 +7933,8 @@ async function doSearch() {
           </div>
         </div>
       `;
+    } finally {
+      stopElapsedTimer();
     }
   }, '判定中…');
 
@@ -7623,19 +8159,29 @@ async function openDetailModal(index) {
     <div class="modal-loading">
       <div class="spinner" style="margin:0 auto 14px;"></div>
       <div class="loading-text">仕様・市場価格を調査中...</div>
+      <div class="loading-elapsed"></div>
     </div>
   `;
 
+  const stopElapsedTimer = startElapsedTimer(bodyEl.querySelector('.loading-elapsed'), DETAIL_ELAPSED_TIME_HINT);
+
   try {
-    const response = await authFetch('/api/product-detail', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        manufacturer: s.manufacturer,
-        model: s.model,
-        name: s.name
-      })
-    });
+    let response;
+    try {
+      response = await authFetch('/api/product-detail', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          manufacturer: s.manufacturer,
+          model: s.model,
+          name: s.name
+        })
+      });
+    } catch {
+      // fetch自体が例外を投げた(通信が切れた等)。api/analyze.jsのdoSearch()と
+      // 同じ考え方(回数が戻ったか確認できないためDETAIL_FAILURE_MESSAGE_BASEを使う)。
+      throw new Error(DETAIL_FAILURE_MESSAGE_BASE);
+    }
 
     const data = await response.json();
 
@@ -7644,14 +8190,39 @@ async function openDetailModal(index) {
         handleSessionExpired(closeDetailModal);
         return;
       }
-      throw new Error(data.error || '取得に失敗しました');
+      // 無料お試し・詳細調査(5回)の上限到達。検索の上限(quota-limit-notice)とは
+      // 別枠で、このモーダルの中にだけ出す(ボタンは出さない。一覧側の「プランを見る」
+      // と役割が重なるボタンを並べないため)。
+      if (response.status === 429 && data.error === 'trial_limit_exceeded') {
+        throw new Error('お試しで詳細を調べられるのは5回までです。続けてご利用になるには、プランのお申し込みが必要です。');
+      }
+      // 無料お試し・全体(1日)の上限到達。文言は前回決定済みのものをそのまま出す。
+      if (response.status === 429 && data.error === 'trial_daily_limit_exceeded') {
+        throw new Error(data.message || '本日のお試しの上限に達しました。明日またお試しください。');
+      }
+      // 無料お試し・回数を確認できない。
+      if (response.status === 503 && data.error === 'trial_quota_unavailable') {
+        throw new Error('ただいま回数を確認できません。時間をおいて、もう一度お試しください。');
+      }
+      // サーバー側で「使える結果が返せなかった」と判断した場合(タイムアウト・
+      // Anthropicのエラー・応答が完結していなかった場合)。api/product-detail.jsの
+      // detailFailureBody()が組み立てたmessageをそのまま使う。
+      throw new Error(data.message || data.error || '取得に失敗しました');
     }
 
     const raw = data.content
       .filter(b => b.type === 'text')
       .map(b => b.text)
       .join('');
-    const detail = extractJSON(raw);
+    let detail;
+    try {
+      detail = extractJSON(raw);
+    } catch {
+      // ここに来る時点でサーバーは200(成功)を返しており、回数は戻っていない
+      // (api/analyze.jsのdoSearch()と同じ考え方。通常はlib/anthropicResult.jsの
+      // サーバー側検証で弾かれるはずだが、万一の食い違いに備えて残す)。
+      throw new Error(DETAIL_FAILURE_MESSAGE_BASE);
+    }
 
     detailCache[cacheKey] = detail;
     renderDetailModal(detail, s);
@@ -7660,6 +8231,8 @@ async function openDetailModal(index) {
     bodyEl.innerHTML = `
       <div class="error-box">⚠️ ${escapeHtml(err.message) || '詳細情報の取得に失敗しました。もう一度お試しください。'}</div>
     `;
+  } finally {
+    stopElapsedTimer();
   }
 }
 
@@ -7746,7 +8319,17 @@ function copyOrder() {
   });
 }
 
+// 見積書を作る3つの入口(openEstimateFromCart()・openEstimateFromCaseDetail()の
+// 両方がこの関数を呼ぶため、どちらから来ても等しく効く)。お試し中は
+// checkCompanyAndRoute()で自社情報の入力を求めていない(工程13修正)ため、ここで
+// 初めて確認し、未入力ならshowEstimateCompanyPrompt()で入力を求めてから戻ってくる
+// (保存成功時にsaveCompanyInfo()がこの関数を呼び直す)。
 function showEstimateForm() {
+  if (isCompanyInfoMissingRequiredFields(companyInfo)) {
+    showEstimateCompanyPrompt();
+    return;
+  }
+
   renderEstimateCompanyDisplay();
   renderEstimateCartItems();
 

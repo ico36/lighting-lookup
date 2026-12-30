@@ -5,6 +5,7 @@
 import { requireAuthWithPlan } from './_auth';
 import { redis, redisKey } from '../lib/redis';
 import { readQuota } from '../lib/quota';
+import { buildTrialQuotaResponse } from '../lib/trialQuota';
 import { getTosConsent, isTosConsentCurrent, recordTosConsent, CURRENT_TOS_VERSION } from '../lib/legalConsent';
 import { PREFECTURES } from '../lib/prefectures';
 import { stripe, getActiveSubscriptionWithItem } from '../lib/subscription';
@@ -39,7 +40,15 @@ export default async function handler(req, res) {
     // 残り検索回数も一緒に返す。ログイン済みのまま画面を開き直した場合
     // (セッションは30日有効)は api/login.js を通らないため、ここで返さないと
     // 次に検索するまで「残り○回」を表示できない。カウントは増やさない読み取り専用。
-    const quota = await readQuota({ email, limits, period, campaign });
+    //
+    // 【お試し中はbuildTrialQuotaResponse()を使う】trialはperiod: nullのため、
+    // そのままreadQuota()に渡すと「請求期間なし=無制限」に倒れてしまい、画面を
+    // 開き直すたびに「残り○回」ではなく無制限として表示されてしまう
+    // (finalizeSessionLogin()・api/reset-password.jsの登録完了直後は正しく
+    // buildTrialQuotaResponse()を使っていたが、ここだけ漏れていた)。
+    const quota = limits.plan === 'trial'
+      ? await buildTrialQuotaResponse(email)
+      : await readQuota({ email, limits, period, campaign });
     // 規約同意の状態も一緒に返す。専用エンドポイントは作らず、ここに相乗りさせる方針
     // (当時はapi配下の12ファイル上限が理由で、api/login.jsと同じ事情だった。
     // 2026-11-01にProへ移行しこの上限は無くなったが、相乗りさせる構成はそのまま
@@ -124,10 +133,14 @@ export default async function handler(req, res) {
     // 自体・レスポンスには影響させない(api/login.jsの会員番号採番と同じ形。
     // :264-272参照)。
     //
-    // 管理者(limits.plan === 'admin')はStripe顧客を持たないため、不要な
-    // Stripe往復を避けるために先に弾く(login.jsが管理者をhasMemberNo()より前で
-    // 弾いているのと同じ考え方)。
-    if (limits.plan !== 'admin') {
+    // 管理者(limits.plan === 'admin')・無料お試し(limits.plan === 'trial')は
+    // どちらもStripe往復を避けるために先に弾く(login.jsが管理者をhasMemberNo()より
+    // 前で弾いているのと同じ考え方)。お試しは照明サーチの契約(subscription)が
+    // 無いためgetActiveSubscriptionWithItem()の結果的には何もしないが、
+    // KYノートだけの契約者(同じStripeアカウントに別製品のCustomerがある)の場合、
+    // customerIdだけは見つかってしまう。明示的にここで弾いておくことで、
+    // 将来の実装変更でcustomerIdだけを見て更新してしまう事故を防ぐ(決定事項)。
+    if (limits.plan !== 'admin' && limits.plan !== 'trial') {
       try {
         const { customerId, subscription } = await getActiveSubscriptionWithItem(email);
         // subscriptionがnull(KYノートのみの契約・解約済み等)、または

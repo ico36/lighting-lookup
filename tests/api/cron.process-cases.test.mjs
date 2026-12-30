@@ -181,6 +181,48 @@ test('顧客なし: ライトプランの予備値(30)が焼き込まれる', as
   assert.notEqual(updated.retentionDays, -1);
 });
 
+test('お試し確定者: getSubscriptionStateCached()を呼ばずにTRIAL_RETENTION_DAYS(30)が焼き込まれる(工程11)', async () => {
+  const email = 'trial-auto-lose@example.com';
+  const record = await createStaleOpenCase(email);
+  const { createPendingTrial, confirmTrial, TRIAL_RETENTION_DAYS } = await import('../../lib/trial.js');
+  await createPendingTrial(email);
+  await confirmTrial(email);
+  // Stripeに問い合わせたら失敗するようにしておく。お試し確定者はこれを経由しない
+  // (getSubscriptionStateCached()を呼ばない)ことの確認を兼ねる。
+  fakeStripe.__setHandler('customers.list', async () => {
+    throw new Error('お試し確定者なのにStripeへ問い合わせてしまった');
+  });
+
+  const res = await callCron();
+
+  assert.deepEqual(res.body.errors, []);
+  const updated = await getCase(record.id);
+  assert.equal(updated.retentionDays, TRIAL_RETENTION_DAYS);
+  assert.equal(TRIAL_RETENTION_DAYS, 30);
+});
+
+test('お試し確定者: 自動失注してもサブスク状態キャッシュ(subcheck:*)には一切書き込まれない(工程11、契約後の最大1時間の誤判定を防ぐ)', async () => {
+  const email = 'trial-no-cache-pollution@example.com';
+  await createStaleOpenCase(email);
+  const { createPendingTrial, confirmTrial } = await import('../../lib/trial.js');
+  await createPendingTrial(email);
+  await confirmTrial(email);
+  const { redisKey: buildKey } = await import('../../lib/redis.js');
+
+  await callCron();
+
+  // subcheck:*(lib/subscription.jsのCACHE_SCHEMA_VERSION)はバージョン文字列を
+  // 含むため、prefixでSCANして「このメール宛のキーが一切無い」ことを確認する。
+  let cursor = '0';
+  let found = [];
+  do {
+    const [next, batch] = await redis.scan(cursor, { match: buildKey('subcheck', '*'), count: 100 });
+    found.push(...batch);
+    cursor = next;
+  } while (String(cursor) !== '0');
+  assert.deepEqual(found, [], 'お試し確定者に対してサブスク状態キャッシュが一切書き込まれていないはず');
+});
+
 test('degraded(Stripe障害): 従来どおり見送られ、retentionDaysは焼き込まれない', async () => {
   const email = 'degraded@example.com';
   const record = await createStaleOpenCase(email);

@@ -13,6 +13,7 @@ import { __resetFakeRedis, redis, redisKey } from '../support/fakes/redis.mjs';
 import * as fakeWebauthn from '../support/fakes/simplewebauthn-server.mjs';
 import { savePasskey, getPasskeyRecord, saveAuthenticationChallenge } from '../../lib/passkeyStore.js';
 import { decodeSessionToken } from '../../api/_auth.js';
+import { createPendingTrial, confirmTrial } from '../../lib/trial.js';
 
 const EMAIL = 'login-verify-tester@example.com';
 const ADMIN_EMAIL = 'admin-login-verify@example.com';
@@ -175,6 +176,22 @@ test('契約が確認できない場合は401 SUBSCRIPTION_INACTIVE(PASSKEY_LOGI
 
   const record = await getPasskeyRecord(EMAIL, CREDENTIAL_ID);
   assert.equal(record.counter, 1);
+});
+
+test('trial確定者: パスキーでも2日目以降ログインでき、Stripeには問い合わせない', async () => {
+  await createPendingTrial(EMAIL);
+  await confirmTrial(EMAIL);
+  await seedPasskey();
+  const nonce = await saveAuthenticationChallenge('challenge-abc');
+
+  const res = fakeRes();
+  await handler(req({ response: sampleResponse(), nonce }), res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.admin, false);
+  assert.equal(res.body.trial, true);
+  assert.equal(res.body.quota.plan, 'trial');
+  assert.deepEqual(fakeStripe.__getCallLog(), [], 'Stripeへは一切問い合わせないはず');
 });
 
 test('response・nonceが無い/不正な場合も同じ401 PASSKEY_LOGIN_FAILEDになる', async () => {

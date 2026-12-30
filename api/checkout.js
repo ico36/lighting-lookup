@@ -119,8 +119,20 @@ export default async function handler(req, res) {
 // メールアドレスからStripe顧客IDを解決するため、リクエストボディのemailは信用しない
 // (他人のメールアドレスを渡して他社の契約を解約できてしまうことを防ぐ)。
 async function handleCreatePortalSession(req, res) {
-  const email = await requireAuth(req, res);
-  if (!email) return; // requireAuth内で既に401/500レスポンス済み
+  // 無料お試し(limits.plan === 'trial')を解約ページから弾くため、
+  // limitsが必要なrequireAuthWithPlan()を使う(従来のrequireAuth()から変更)。
+  const auth = await requireAuthWithPlan(req, res);
+  if (!auth) return; // requireAuthWithPlan内で既に401/500レスポンス済み
+  const { email, limits } = auth;
+
+  // getStripeCustomerIdByEmail()は照明サーチのPriceへの絞り込みを行わない
+  // (メールアドレスだけでStripe顧客を解決する)ため、KYノートだけの契約者が
+  // お試しを使っている場合でもKYノートのStripe顧客が見つかってしまう。
+  // お試し中は照明サーチの契約が無い(解約するものが無い)ため、Stripeへ
+  // 問い合わせる前にここで弾く(決定事項)。
+  if (limits.plan === 'trial') {
+    return res.status(404).json({ error: '契約情報が見つかりませんでした' });
+  }
 
   try {
     const customerId = await getStripeCustomerIdByEmail(email);
@@ -1246,7 +1258,8 @@ async function handleCreateCheckout(req, res) {
   try {
     // 既存顧客の解決と、有効な契約が既にあるかの確認を1回のStripe往復
     // (customers.list + subscriptions.list)にまとめる(lib/subscription.jsの共有ヘルパー)。
-    const { customerId, subscription, historyCount } = await getActiveSubscriptionWithItem(normalizedEmail);
+    const { customerId, subscription, historyCount, hasAnyLiveOrPastDue } =
+      await getActiveSubscriptionWithItem(normalizedEmail);
 
     if (subscription) {
       return res.status(409).json({
@@ -1255,16 +1268,31 @@ async function handleCreateCheckout(req, res) {
       });
     }
 
-    // ここまでで契約中でないことを確認できた。これより後だけが顧客オブジェクトに
-    // 書き込む(契約中の顧客には一切書き込まない)。社名をcustomer.nameに反映し、
-    // 初回の請求書・領収書の宛名を決済画面のカード名義ではなく社名にするための対応
+    // ここまでで照明サーチの契約中でないことを確認できた。これより後だけが
+    // 顧客オブジェクトに書き込む。社名をcustomer.nameに反映し、初回の請求書・
+    // 領収書の宛名を決済画面のカード名義ではなく社名にするための対応
     // (customer_updateは指定しない=既定のnever。Checkoutがカード名義で上書きするのを防ぐ)。
+    //
+    // 【他製品(KYノート等)の契約が生きている既存顧客は、決済完了後に反映を遅らせる】
+    // (2026-12の修正)。hasAnyLiveOrPastDueは製品を問わず有効/支払い遅延中の契約が
+    // 1つでもあるかどうか(照明サーチを解約済みでKYノートだけ契約中の人も対象になる)。
+    // この場合、支払い前・本人確認なしの時点で他製品側の顧客名・metadataを書き換える
+    // (新しい顧客を別に作る案は不採用。同じメールの顧客が2つになりログインできなく
+    // なる恐れがあるため)。代わりにsubscription_data.metadataへ社名を乗せ、
+    // api/stripe-webhook.jsが照明サーチの有効な契約を確認できてから反映する。
+    // 有効/支払い遅延中の契約が無い既存顧客・新規顧客は、従来どおり即時に反映する
+    // (初回の請求書の宛名が元の名前のままになる可能性はこの対象だけに限定され、許容する)。
     let resolvedCustomerId;
+    let deferCompanyNameUpdate = false;
     if (customerId) {
-      await stripe.customers.update(customerId, {
-        name: normalizedCompanyName,
-        metadata: { signup_company_name: normalizedCompanyName },
-      });
+      if (hasAnyLiveOrPastDue) {
+        deferCompanyNameUpdate = true;
+      } else {
+        await stripe.customers.update(customerId, {
+          name: normalizedCompanyName,
+          metadata: { signup_company_name: normalizedCompanyName },
+        });
+      }
       resolvedCustomerId = customerId;
     } else {
       const createdCustomer = await stripe.customers.create({
@@ -1320,6 +1348,16 @@ async function handleCreateCheckout(req, res) {
     const host = req.headers.host;
     const baseUrl = `${protocol}://${host}`;
 
+    // サブスクリプションのmetadataへそのまま引き継がれる項目をまとめる
+    // (Checkout完了後に実際に作られるサブスクリプションへ、Webhookを使わずに
+    // 渡せるStripe Checkoutの標準機能)。回数2倍キャンペーンの対象フラグと、
+    // 顧客名の反映を遅らせた場合の社名(app_signup_company_name、
+    // api/stripe-webhook.jsが読む)を両方ここに乗せる。
+    const subscriptionMetadata = {
+      ...(isCampaignEligible ? { app_campaign_2x: 'true' } : {}),
+      ...(deferCompanyNameUpdate ? { app_signup_company_name: normalizedCompanyName } : {}),
+    };
+
     const session = await stripe.checkout.sessions.create({
       payment_method_types: ['card'],
       mode: 'subscription',
@@ -1329,9 +1367,7 @@ async function handleCreateCheckout(req, res) {
       customer: resolvedCustomerId,
       line_items: [{ price: priceId, quantity: 1 }],
       ...(discounts ? { discounts } : {}),
-      // Checkout完了後に実際に作られるサブスクリプションのmetadataへそのまま
-      // 引き継がれる(Webhookを使わずに済む、Stripe Checkoutの標準機能)。
-      ...(isCampaignEligible ? { subscription_data: { metadata: { app_campaign_2x: 'true' } } } : {}),
+      ...(Object.keys(subscriptionMetadata).length > 0 ? { subscription_data: { metadata: subscriptionMetadata } } : {}),
       // 利用規約への同意を必須にする。Stripeダッシュボード(設定 > 契約条件)に
       // 利用規約URLを登録していないとこのセッション作成自体がエラーになる。
       // このURLはStripe側の設定項目でコードからは組み立てられないため、

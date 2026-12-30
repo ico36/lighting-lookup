@@ -152,6 +152,22 @@ const LIB_PASSKEY_STORE_JS = path.join(REPO_ROOT, 'lib', 'passkeyStore.js');
 // フェイクへ。lib/passkeyPrompt.js自体は本物のまま読み込む。
 const LIB_PASSKEY_PROMPT_JS = path.join(REPO_ROOT, 'lib', 'passkeyPrompt.js');
 
+// lib/trial.js が読む `./redis`(trial:{email}・trial:index・trial:canonical:*の
+// 読み書き)も同じフェイクへ。lib/trial.js自体は本物のまま読み込む。
+const LIB_TRIAL_JS = path.join(REPO_ROOT, 'lib', 'trial.js');
+
+// lib/trialQuota.js が読む `./redis`(trial:quota:*のカウンタ)も同じフェイクへ。
+// `./trial`(TRIAL_SEARCH_LIMIT等の定数)・`./dateMath`は通常どおり本物を読み込む。
+const LIB_TRIAL_QUOTA_JS = path.join(REPO_ROOT, 'lib', 'trialQuota.js');
+
+// lib/trialStats.js が読む `./redis`(trial:counted:*・trial:stats:*の読み書き)も
+// 同じフェイクへ。`./trial`(getTrialRecord)・`./dateMath`は本物を読み込む。
+const LIB_TRIAL_STATS_JS = path.join(REPO_ROOT, 'lib', 'trialStats.js');
+
+// lib/requestDedup.js が読む `./redis`(reqDedup:*の読み書き。同じ検索操作の
+// 二重計上防止)も同じフェイクへ。lib/requestDedup.js自体は本物のまま読み込む。
+const LIB_REQUEST_DEDUP_JS = path.join(REPO_ROOT, 'lib', 'requestDedup.js');
+
 // api/webauthn/register-options.js・register-verify.js・passkeys.js・prompt.js が
 // 読む `../_auth` をフェイクへ。これらはapi/company.js・api/cases/*と同じ考え方
 // (「誰でログイン中か」はテスト側が直接差し込みたい設定であり、本題のパスキー
@@ -167,6 +183,12 @@ const WEBAUTHN_PROMPT_JS = path.join(REPO_ROOT, 'api', 'webauthn', 'prompt.js');
 // 同じ深さ(api/配下1階層)のため、specifierは同じ`../../lib/redis`になる。
 const WEBAUTHN_LOGIN_OPTIONS_JS = path.join(REPO_ROOT, 'api', 'webauthn', 'login-options.js');
 const WEBAUTHN_LOGIN_VERIFY_JS = path.join(REPO_ROOT, 'api', 'webauthn', 'login-verify.js');
+
+// api/info/[type].js が読む `../../lib/redis`(admin-prefecture-statsのcompany:*
+// SCAN/MGET、工程12で追加したtrial:index参照)も同じフェイクへ。api/info/[type].js
+// 自体・lib/companyStats.js・lib/trial.js(自身の`./redis`は既にLIB_TRIAL_JSの
+// ルールでフェイク済み)は本物のまま読み込む。
+const API_INFO_TYPE_JS = path.join(REPO_ROOT, 'api', 'info', '[type].js');
 
 export async function resolve(specifier, context, nextResolve) {
   // 1. Stripe SDK 全体をフェイクへ。実SDKは一切ロードしない
@@ -237,7 +259,11 @@ export async function resolve(specifier, context, nextResolve) {
       parentPath === LIB_STATS_SNAPSHOTS_JS ||
       parentPath === LIB_STATS_WEEKLY_EMAIL_JS ||
       parentPath === LIB_PASSKEY_STORE_JS ||
-      parentPath === LIB_PASSKEY_PROMPT_JS
+      parentPath === LIB_PASSKEY_PROMPT_JS ||
+      parentPath === LIB_TRIAL_JS ||
+      parentPath === LIB_TRIAL_QUOTA_JS ||
+      parentPath === LIB_TRIAL_STATS_JS ||
+      parentPath === LIB_REQUEST_DEDUP_JS
     ) {
       return { url: new URL('redis.mjs', FAKES_DIR).href, shortCircuit: true };
     }
@@ -270,7 +296,8 @@ export async function resolve(specifier, context, nextResolve) {
     if (
       parentPath === CRON_PROCESS_CASES_JS ||
       parentPath === WEBAUTHN_LOGIN_OPTIONS_JS ||
-      parentPath === WEBAUTHN_LOGIN_VERIFY_JS
+      parentPath === WEBAUTHN_LOGIN_VERIFY_JS ||
+      parentPath === API_INFO_TYPE_JS
     ) {
       return { url: new URL('redis.mjs', FAKES_DIR).href, shortCircuit: true };
     }

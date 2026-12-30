@@ -25,6 +25,7 @@ import { getSubscriptionStateCached } from '../lib/subscription';
 import { createPasswordResetToken } from '../lib/passwordReset';
 import { sendPasswordResetEmail } from '../lib/passwordResetMail';
 import { getPasswordRecord } from '../lib/passwordStore';
+import { isConfirmedTrialUser } from '../lib/trial';
 
 // 要求自体の回数制限。email単位は旧OTP方式のrequest-otpと同じ10回/h
 // (ky-formのlib/passwordResetRateLimit.jsは3回/hだが、ここは「パスワード設定メールを
@@ -81,10 +82,13 @@ export default async function handler(req, res) {
   }
 
   try {
-    // ADMIN_EMAILSだけ契約チェックをスキップする(Stripe顧客を持たないため)。
-    // それ以外は現在の契約状態を見て、有効な場合だけ実際に送る。
+    // ADMIN_EMAILS・無料お試し確定者はどちらも契約チェックをスキップする
+    // (Stripe顧客を持たないため)。それ以外は現在の契約状態を見て、有効な場合
+    // だけ実際に送る。||の短絡評価により、admin・トライアルのいずれかがtrueなら
+    // Stripeへは問い合わせない。
     const admin = isAdminEmail(normalizedEmail);
-    const shouldSend = admin || (await getSubscriptionStateCached(normalizedEmail)).active;
+    const shouldSend =
+      admin || (await isConfirmedTrialUser(normalizedEmail)) || (await getSubscriptionStateCached(normalizedEmail)).active;
 
     if (shouldSend) {
       // purposeはpassword:{email}の有無だけで決める(クライアントの指定は信用しない)。

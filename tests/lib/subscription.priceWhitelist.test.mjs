@@ -15,6 +15,7 @@ import assert from 'node:assert/strict';
 import {
   getActiveSubscriptionWithItem,
   checkActiveSubscriptionLive,
+  resolveOwnerDeletionRecheck,
 } from '../../lib/subscription.js';
 import * as fakeStripe from '../support/fakes/stripe.mjs';
 import { __resetFakeRedis } from '../support/fakes/redis.mjs';
@@ -158,11 +159,89 @@ test('KYノートだけ解約済み、照明サーチは契約したことが無
   assert.equal(result.lastPlanLimits, null);
 });
 
+// --- resolveOwnerDeletionRecheck(): 削除直前の再確認もPrice IDで絞り込む ---
+// (2026-12、無料お試し機能の設計時に発覚・修正。lib/ownerDeletion.jsの
+// processDueOwnerDeletions()が削除直前に呼ぶ。修正前はKYノートだけの有効な
+// 契約を「契約が生きている」と誤判定し、照明サーチの削除が永久に止まっていた)。
+
+test('resolveOwnerDeletionRecheck(): KYノートだけ有効(active)でも、hasLiveOrPastDueはfalse(削除が止まらない)', async () => {
+  fakeStripe.__setHandler('subscriptions.list', async () => ({
+    data: [subWithOtherProductPrice('price_kynote_test', { status: 'active' })],
+  }));
+
+  const result = await resolveOwnerDeletionRecheck(EMAIL);
+
+  assert.equal(result.hasLiveOrPastDue, false);
+  assert.equal(result.latestEndedAt, null, '照明サーチの終了済み契約が無いためnull');
+});
+
+test('resolveOwnerDeletionRecheck(): KYノートだけ支払い遅延中(past_due)でも、hasLiveOrPastDueはfalse', async () => {
+  fakeStripe.__setHandler('subscriptions.list', async () => ({
+    data: [subWithOtherProductPrice('price_kynote_test', { status: 'past_due' })],
+  }));
+
+  const result = await resolveOwnerDeletionRecheck(EMAIL);
+
+  assert.equal(result.hasLiveOrPastDue, false);
+});
+
+test('resolveOwnerDeletionRecheck(): 照明サーチが有効(active)なら、従来どおりhasLiveOrPastDue:true', async () => {
+  fakeStripe.__setHandler('subscriptions.list', async () => ({
+    data: [subOf('price_standard_test', { status: 'active' })],
+  }));
+
+  const result = await resolveOwnerDeletionRecheck(EMAIL);
+
+  assert.equal(result.hasLiveOrPastDue, true);
+});
+
+test('resolveOwnerDeletionRecheck(): 照明サーチが支払い遅延中(past_due)なら、従来どおりhasLiveOrPastDue:true', async () => {
+  fakeStripe.__setHandler('subscriptions.list', async () => ({
+    data: [subOf('price_standard_test', { status: 'past_due' })],
+  }));
+
+  const result = await resolveOwnerDeletionRecheck(EMAIL);
+
+  assert.equal(result.hasLiveOrPastDue, true);
+});
+
+test('resolveOwnerDeletionRecheck(): 照明サーチを解約・KYノートは有効 → hasLiveOrPastDue:falseで、latestEndedAtは照明サーチの解約時刻(KYノートの終了は無視)', async () => {
+  const endedAtSec = Math.floor(Date.now() / 1000) - 3600;
+  fakeStripe.__setHandler('subscriptions.list', async () => ({
+    data: [
+      subOf('price_standard_test', { id: 'sub_lighting_canceled', status: 'canceled', ended_at: endedAtSec, canceled_at: endedAtSec }),
+      subWithOtherProductPrice('price_kynote_test', { id: 'sub_kynote_active', status: 'active' }),
+    ],
+  }));
+
+  const result = await resolveOwnerDeletionRecheck(EMAIL);
+
+  assert.equal(result.hasLiveOrPastDue, false, 'KYノートが有効でも照明サーチは解約済みなので削除してよい');
+  assert.equal(result.latestEndedAt, endedAtSec * 1000);
+});
+
+test('resolveOwnerDeletionRecheck(): Stripe顧客が見つからなければ従来どおりhasLiveOrPastDue:false・latestEndedAt:null', async () => {
+  fakeStripe.__setHandler('customers.list', async () => ({ data: [] }));
+
+  const result = await resolveOwnerDeletionRecheck(EMAIL);
+
+  assert.deepEqual(result, { hasLiveOrPastDue: false, latestEndedAt: null });
+});
+
 test('照明サーチのPrice ID環境変数が1つでも欠けると例外を投げる(fail-closed、全部許可に倒れない)', async () => {
   delete process.env.STRIPE_PRICE_ID_PRO;
 
   await assert.rejects(
     () => getActiveSubscriptionWithItem(EMAIL),
+    /STRIPE_PRICE_ID_PRO/
+  );
+});
+
+test('resolveOwnerDeletionRecheck(): 照明サーチのPrice ID環境変数が1つでも欠けると例外を投げる(fail-closed)', async () => {
+  delete process.env.STRIPE_PRICE_ID_PRO;
+
+  await assert.rejects(
+    () => resolveOwnerDeletionRecheck(EMAIL),
     /STRIPE_PRICE_ID_PRO/
   );
 });

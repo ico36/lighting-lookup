@@ -40,7 +40,15 @@ function getZset(key) {
   return zsets.get(key);
 }
 
+let getFailureKeys = new Set();
+
+// lib/trial.jsのisConfirmedTrialUser()の「読み取り自体が失敗した場合は通常の
+// Stripe経路にフォールバックする」を検証するためのテスト専用フック。
+// __makeDelFail()と同じ方式。
 async function get(key) {
+  if (getFailureKeys.has(key)) {
+    throw new Error(`[fake redis] get(${key}) failure injected for test`);
+  }
   return strings.has(key) ? strings.get(key) : null;
 }
 
@@ -79,17 +87,41 @@ async function set(key, value, opts) {
 // otp:attempts:{email} 用。real Upstash の INCR と同様、存在しないキーは0から始める
 // (lib/otp.js の storeOtp() が先に0で作る前提だが、直接 incr() を呼ぶテストも通るように
 // フェイク単体でも動くようにしておく)。
+let incrFailureKeys = new Set();
+
+// lib/trialQuota.jsの「回数を確認できないときは止める」(フェイルクローズ)を
+// 検証するためのテスト専用フック。__makeDelFail()と同じ方式。
 async function incr(key) {
+  if (incrFailureKeys.has(key)) {
+    throw new Error(`[fake redis] incr(${key}) failure injected for test`);
+  }
   const current = strings.has(key) ? Number(strings.get(key)) : 0;
   const next = current + 1;
   strings.set(key, next);
   return next;
 }
 
+// real Upstash の DECR と同様、存在しないキーは0から始める(0未満にもなり得る)。
+// lib/quota.js・lib/trialQuota.jsの「確保した枠を戻す」ロールバックで使う。
+async function decr(key) {
+  const current = strings.has(key) ? Number(strings.get(key)) : 0;
+  const next = current - 1;
+  strings.set(key, next);
+  return next;
+}
+
 // real Redis と同様、存在しないキーへのEXPIREは何もしない(0を返す)。
+// hashes/setsも対象に含める(lib/trialStats.jsのtrial:counted:{email}はHashのため)。
 async function expire(key, seconds) {
-  if (!strings.has(key) && !lists.has(key) && !zsets.has(key)) return 0;
+  if (!strings.has(key) && !lists.has(key) && !zsets.has(key) && !hashes.has(key) && !sets.has(key)) return 0;
   ttls.set(key, Date.now() + seconds * 1000);
+  return 1;
+}
+
+// real Redis の PERSIST と同様、TTLを外す。TTLが無かった場合は0を返す。
+async function persist(key) {
+  if (!ttls.has(key)) return 0;
+  ttls.delete(key);
   return 1;
 }
 
@@ -260,6 +292,15 @@ async function hdel(key, ...fields) {
   return removed;
 }
 
+// lib/trialStats.jsの集計済み判定(1回だけ数える)用。本物のUpstash/RedisのHSETNXと
+// 同様、fieldが既に存在する場合は何もせず0を返す(新規に設定できたら1)。
+async function hsetnx(key, field, value) {
+  const h = getHash(key);
+  if (h.has(field)) return 0;
+  h.set(field, value);
+  return 1;
+}
+
 function pipeline() {
   const queue = [];
   const chain = {
@@ -268,6 +309,7 @@ function pipeline() {
     zrem: (...args) => { queue.push(() => zrem(...args)); return chain; },
     rpush: (...args) => { queue.push(() => rpush(...args)); return chain; },
     del: (...args) => { queue.push(() => del(...args)); return chain; },
+    sadd: (...args) => { queue.push(() => sadd(...args)); return chain; },
     hset: (...args) => { queue.push(() => hset(...args)); return chain; },
     hdel: (...args) => { queue.push(() => hdel(...args)); return chain; },
     async exec() {
@@ -280,8 +322,8 @@ function pipeline() {
 }
 
 export const redis = {
-  get, getdel, set, incr, expire, del, rpush, lrange, zadd, zrem, zcard, zrange, scan, pipeline, mget,
-  sadd, srem, smembers, scard, hset, hget, hgetall, hdel,
+  get, getdel, set, incr, decr, expire, persist, del, rpush, lrange, zadd, zrem, zcard, zrange, scan, pipeline, mget,
+  sadd, srem, smembers, scard, hset, hget, hgetall, hdel, hsetnx,
 };
 
 export function __resetFakeRedis() {
@@ -292,11 +334,23 @@ export function __resetFakeRedis() {
   hashes.clear();
   ttls.clear();
   delFailureKeys.clear();
+  incrFailureKeys.clear();
+  getFailureKeys.clear();
 }
 
 /** 指定したキーを含むdel()呼び出しを例外にする(テスト専用)。__resetFakeRedis()でクリアされる。 */
 export function __makeDelFail(key) {
   delFailureKeys.add(key);
+}
+
+/** 指定したキーへのincr()呼び出しを例外にする(テスト専用)。__resetFakeRedis()でクリアされる。 */
+export function __makeIncrFail(key) {
+  incrFailureKeys.add(key);
+}
+
+/** 指定したキーへのget()呼び出しを例外にする(テスト専用)。__resetFakeRedis()でクリアされる。 */
+export function __makeGetFail(key) {
+  getFailureKeys.add(key);
 }
 
 // 「TTL経過後」を模すテスト専用ヘルパー。実タイマーを待たず、該当キーを即座に

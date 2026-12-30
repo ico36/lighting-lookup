@@ -12,10 +12,27 @@ import { redis, redisKey } from '../../lib/redis';
 import { isAdminEmail } from '../../lib/adminEmails';
 import { buildPrefectureStats } from '../../lib/companyStats';
 import { formatMemberNo } from '../../lib/memberNo';
+import { TRIAL_INDEX_KEY } from '../../lib/trial';
 
 async function getAnnouncements(req, res) {
   const announcements = (await redis.get(redisKey('announcements'))) || [];
   return res.status(200).json({ announcements });
+}
+
+// 無料お試し中(=まだ契約に至っていない)のメールアドレスの集合を返す(工程12)。
+// trial:indexには確定(confirmed)・契約済み(converted)の両方が載るが、ここで
+// 除外したいのは「契約に至っていない」confirmedだけ(convertedは通常の契約者と
+// 同じ扱いにする、決定事項)。
+async function listTrialExcludeEmails() {
+  const trialEmails = await redis.smembers(TRIAL_INDEX_KEY);
+  if (trialEmails.length === 0) return new Set();
+
+  const records = await redis.mget(...trialEmails.map((e) => redisKey('trial', e)));
+  const excluded = new Set();
+  trialEmails.forEach((trialEmail, i) => {
+    if (records[i]?.status === 'confirmed') excluded.add(trialEmail);
+  });
+  return excluded;
 }
 
 // company:{email}(Preview環境ではpreview:company:{email})を全件SCANし、
@@ -51,7 +68,8 @@ async function getAdminPrefectureStats(req, res, email) {
   }
 
   const values = await redis.mget(...keys);
-  const { total, unregistered, byPrefecture } = buildPrefectureStats(keys, values);
+  const excludeEmails = await listTrialExcludeEmails();
+  const { total, unregistered, byPrefecture } = buildPrefectureStats(keys, values, { excludeEmails });
 
   return res.status(200).json({
     generatedAt: new Date().toISOString(),
