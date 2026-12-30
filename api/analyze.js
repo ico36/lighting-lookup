@@ -68,17 +68,18 @@ async function clearDedupOnFailure(validRequestId, email) {
 //     呼べてしまう（照明と無関係な用途にAPIキーを使える）穴を塞ぐため
 //
 // 2026-11-01にHobbyからProへ移行済み(Vercel公式ドキュメント上、Proの上限は
-// 既定300秒・ベータ無効で最大800秒)。pause_turnの継続・応答が完結していない
-// 場合の自動1回やり直し(lib/anthropicCall.js)を含めても、TOTAL_TIME_BUDGET_MSの
-// 180秒+前後の処理(入力検証・Redis呼び出し・レスポンス組み立て)の余裕30秒で
-// 足りるため、210秒に留める(Proの既定300秒の範囲内。800秒まで延ばす必要はない)。
-export const config = { maxDuration: 210 };
+// 既定300秒・ベータ無効で最大800秒)。当初TOTAL_TIME_BUDGET_MSを180秒にしていたが、
+// 画面側で待たされる利用者の立場では長すぎるため120秒に短縮(2026-12-30)。
+// pause_turnの継続・応答が完結していない場合の自動1回やり直し(lib/anthropicCall.js)を
+// 含めてもTOTAL_TIME_BUDGET_MSの120秒+前後の処理(入力検証・Redis呼び出し・
+// レスポンス組み立て)の余裕30秒で足りるため、150秒に留める。
+export const config = { maxDuration: 150 };
 
 // Anthropic呼び出し全体(pause_turnの継続・応答が完結していない場合の
 // やり直しを含む)に使える合計時間。lib/anthropicCall.jsが、この値から導いた
 // 締め切りを基準に毎回の呼び出しのタイムアウトを計算する(固定秒数を
 // 積み上げない理由はlib/anthropicCall.jsの冒頭コメント参照)。
-const TOTAL_TIME_BUDGET_MS = 180000;
+const TOTAL_TIME_BUDGET_MS = 120000;
 
 // max_tokens: 以前は1500だったが、後継器・代替品候補が複数件になる場合や
 // web_searchを重ねた後の最終回答で、本文が途中で切れてstop_reason:'max_tokens'

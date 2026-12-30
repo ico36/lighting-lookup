@@ -77,7 +77,6 @@ beforeEach(() => {
   process.env.SESSION_SECRET = 'test-session-secret';
   process.env.ANTHROPIC_API_KEY = 'test-anthropic-key';
   delete process.env.ADMIN_EMAILS;
-  delete process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION;
   delete process.env.ANTHROPIC_WEB_SEARCH_MAX_USES;
   process.env.STRIPE_PRICE_ID_LIGHT = 'price_light_test';
   process.env.STRIPE_PRICE_ID_STANDARD = 'price_standard_test';
@@ -87,7 +86,6 @@ beforeEach(() => {
 
 afterEach(() => {
   globalThis.fetch = REAL_FETCH;
-  delete process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION;
   delete process.env.ANTHROPIC_WEB_SEARCH_MAX_USES;
 });
 
@@ -330,11 +328,10 @@ test('stop_reasonが無い(未指定)既存のテストダブルは従来どお�
   assert.equal(res.statusCode, 200);
 });
 
-// ===== 段階2: 新しいWeb検索ツール版・max_usesの環境変数切り替え時も、
-// 既存の回数処理(消費・戻し)が変わらないことの確認(api/analyze.js経由) =====
+// ===== max_usesの環境変数切り替え時も、既存の回数処理(消費・戻し)が
+// 変わらないことの確認(api/analyze.js経由) =====
 
-test('trial: 新しいツール版(環境変数)が有効でも、成功時は従来どおり回数が1回消費される', async () => {
-  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = '20260209';
+test('trial: max_usesの環境変数が有効でも、成功時は従来どおり回数が1回消費される', async () => {
   process.env.ANTHROPIC_WEB_SEARCH_MAX_USES = '5';
   await setupConfirmedTrial(TRIAL_EMAIL);
 
@@ -345,8 +342,8 @@ test('trial: 新しいツール版(環境変数)が有効でも、成功時は�
   assert.equal(res.body.quota.used, 1);
 });
 
-test('trial: 新しいツール版(環境変数)が有効なときにAnthropicがエラーを返しても、回数は戻る(消費しない)', async () => {
-  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = '20260318';
+test('trial: max_usesの環境変数が有効なときにAnthropicがエラーを返しても、回数は戻る(消費しない)', async () => {
+  process.env.ANTHROPIC_WEB_SEARCH_MAX_USES = '3';
   await setupConfirmedTrial(TRIAL_EMAIL);
   stubAnthropicError(500);
 

@@ -19,11 +19,11 @@ import {
 // 後継器の詳細情報（仕様・市場価格目安・販売ページ）をWeb検索付きで調査するAPI
 //
 // 2026-11-01にHobbyからProへ移行済み。api/analyze.jsと同じ合計時間予算
-// (TOTAL_TIME_BUDGET_MS)+前後の処理の余裕を見て210秒に設定する(詳細な根拠は
-// api/analyze.jsのコメント参照。Proの既定300秒の範囲内)。
-export const config = { maxDuration: 210 };
+// (TOTAL_TIME_BUDGET_MS、2026-12-30に120秒へ短縮)+前後の処理の余裕を見て
+// 150秒に設定する(詳細な根拠はapi/analyze.jsのコメント参照。Proの既定300秒の範囲内)。
+export const config = { maxDuration: 150 };
 
-const TOTAL_TIME_BUDGET_MS = 180000;
+const TOTAL_TIME_BUDGET_MS = 120000;
 // max_tokens: 以前は1500だったが、api/analyze.jsと同じ理由(応答が途中で
 // 切れることがあった)で余裕を持たせる。詳細調査は型番1件分の仕様・価格帯・
 // 購入先のみでanalyze.jsより出力が小さいため2000に留める。

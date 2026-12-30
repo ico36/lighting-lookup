@@ -186,21 +186,7 @@ test('環境変数未設定なら段階1と同じweb_search_20250305・呼び出
   assert.equal(tool.max_uses, 8);
 });
 
-test('ANTHROPIC_WEB_SEARCH_TOOL_VERSIONを設定すると、そのバージョンのweb_searchツールを使う', async () => {
-  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = '20260209';
-  let sentBody;
-  globalThis.fetch = async (url, options) => {
-    sentBody = JSON.parse(options.body);
-    return okResponse({ content: [{ type: 'text', text: '{}' }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 50 } });
-  };
-
-  await callAnthropicWithRetry({ ...BASE_ARGS, totalTimeBudgetMs: 60000 });
-
-  assert.equal(sentBody.tools[0].type, 'web_search_20260209');
-});
-
-test('ANTHROPIC_WEB_SEARCH_TOOL_VERSIONが許可リストに無い値なら、段階1の既定(20250305)に戻す', async () => {
-  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = 'not-a-real-version';
+test('web_searchツールは常にweb_search_20250305を使う(段階2で試した絞り込み機能付き版は不採用。ファイル冒頭コメント参照)', async () => {
   let sentBody;
   globalThis.fetch = async (url, options) => {
     sentBody = JSON.parse(options.body);
@@ -238,8 +224,8 @@ test('ANTHROPIC_WEB_SEARCH_MAX_USESが不正な値(0・負数・数字以外)な
   }
 });
 
-test('新しいツール版でも、cache_controlは変わらず両方(system・tools)に付く', async () => {
-  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = '20260318';
+test('max_usesを環境変数で変えても、cache_controlは変わらず両方(system・tools)に付く', async () => {
+  process.env.ANTHROPIC_WEB_SEARCH_MAX_USES = '3';
   let sentBody;
   globalThis.fetch = async (url, options) => {
     sentBody = JSON.parse(options.body);
@@ -252,8 +238,8 @@ test('新しいツール版でも、cache_controlは変わらず両方(system・
   assert.deepEqual(sentBody.tools[0].cache_control, { type: 'ephemeral', ttl: '1h' });
 });
 
-test('新しいツール版でも、残り時間が足りなければ呼び出さずtimeoutになる(時間切れの扱いは変わらない)', async () => {
-  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = '20260209';
+test('max_usesを環境変数で変えても、残り時間が足りなければ呼び出さずtimeoutになる(時間切れの扱いは変わらない)', async () => {
+  process.env.ANTHROPIC_WEB_SEARCH_MAX_USES = '3';
   let callCount = 0;
   globalThis.fetch = async () => {
     callCount++;
@@ -267,8 +253,8 @@ test('新しいツール版でも、残り時間が足りなければ呼び出�
   assert.equal(callCount, 0);
 });
 
-test('新しいツール版でも、pause_turnの続きを公式の方法(assistantの内容をそのまま積む)で受け取る', async () => {
-  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = '20260209';
+test('max_usesを環境変数で変えても、pause_turnの続きを公式の方法(assistantの内容をそのまま積む)で受け取る', async () => {
+  process.env.ANTHROPIC_WEB_SEARCH_MAX_USES = '3';
   const bodies = [];
   let callCount = 0;
   globalThis.fetch = async (url, options) => {
@@ -284,12 +270,13 @@ test('新しいツール版でも、pause_turnの続きを公式の方法(assist
 
   assert.equal(result.success, true);
   assert.equal(callCount, 2);
-  assert.equal(bodies[1].tools[0].type, 'web_search_20260209', '継続リクエストでもツール版は変わらないはず');
+  assert.equal(bodies[1].tools[0].type, 'web_search_20250305');
+  assert.equal(bodies[1].tools[0].max_uses, 3, '継続リクエストでもmax_usesは変わらないはず');
   assert.deepEqual(bodies[1].messages[1], { role: 'assistant', content: [{ type: 'text', text: '途中' }] });
 });
 
-test('新しいツール版でも、応答が完結していなければ1回だけ自動でやり直す(回数は呼び出し元が1回分しか数えない設計)', async () => {
-  process.env.ANTHROPIC_WEB_SEARCH_TOOL_VERSION = '20260318';
+test('max_usesを環境変数で変えても、応答が完結していなければ1回だけ自動でやり直す(回数は呼び出し元が1回分しか数えない設計)', async () => {
+  process.env.ANTHROPIC_WEB_SEARCH_MAX_USES = '3';
   let callCount = 0;
   globalThis.fetch = async () => {
     callCount++;
@@ -386,6 +373,30 @@ test('概算費用(costUsd)は、キャッシュの書き込み(5分/1時間)・
 
   // 5分書込$3.75 + 1時間書込$6 + 読出$0.3 = $10.05
   assert.ok(Math.abs(result.costUsd - 10.05) < 0.001, `costUsd=${result.costUsd}`);
+});
+
+test('タイムアウト時は、ログのcostUsdを0円や"-"にせず「不明・課金されている可能性あり」と明記する(「課金されない」という推測は使わない)', async () => {
+  globalThis.fetch = async () => {
+    const err = new Error('aborted');
+    err.name = 'AbortError';
+    throw err;
+  };
+
+  const originalLog = console.log;
+  const logs = [];
+  console.log = (...args) => logs.push(args.join(' '));
+  let result;
+  try {
+    result = await callAnthropicWithRetry({ ...BASE_ARGS, totalTimeBudgetMs: 60000 });
+  } finally {
+    console.log = originalLog;
+  }
+
+  assert.equal(result.success, false);
+  assert.equal(result.reason, 'timeout');
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /costUsd=unknown\(timeout, may have been billed\)/);
+  assert.doesNotMatch(logs[0], /costUsd=0\.0000/, '0円だと誤読される表記を出してはいけない');
 });
 
 test('ログにメールアドレス・画像・入力内容を一切含めない(stop_reason・所要時間・web_search回数・トークン数のみ)', async () => {

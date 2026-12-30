@@ -7729,11 +7729,12 @@ const SEARCH_FAILURE_MESSAGE_BASE = '検索に時間がかかり、結果を取�
 const DETAIL_FAILURE_MESSAGE_BASE = '詳細情報の取得に時間がかかり、結果を取得できませんでした。もう一度お試しください。';
 
 // 検索中・詳細調査中に表示する「通常○〜○秒ほどかかります」の目安秒数。
-// 2026-12-29時点ではPreviewでの10件程度の計測結果に基づく値
-// (型番検索・写真検索で傾向が異なる場合は大きい方に寄せる)。実際の処理
-// (Web検索の回数・pause_turnの継続・やり直しの有無)によって変動するため、
-// 固定の「○○を確認中」といった段階表示はしない(経過秒数と目安だけを示す)。
-const SEARCH_ELAPSED_TIME_HINT = { lowSeconds: 20, highSeconds: 45 };
+// Previewでの実測(FSS8-321、プロンプトキャッシュ導入後)で38〜42秒程度だった
+// ことに基づく値(2026-12-30時点。型番検索・写真検索で傾向が異なる場合は
+// 大きい方に寄せる)。実際の処理(Web検索の回数・pause_turnの継続・やり直しの
+// 有無)によって変動するため、固定の「○○を確認中」といった段階表示はしない
+// (経過秒数と目安だけを示す)。
+const SEARCH_ELAPSED_TIME_HINT = { lowSeconds: 30, highSeconds: 60 };
 const DETAIL_ELAPSED_TIME_HINT = { lowSeconds: 15, highSeconds: 35 };
 const ELAPSED_TIME_EXTENDED_TEXT = '詳しく調べています。もう少しお待ちください';
 
@@ -7825,8 +7826,8 @@ async function doSearch() {
       // サーバーが「処理中(202)」を返した場合、新たに検索をやり直すのではなく、
       // 少し待って同じrequestId(同じbody)で確認し直す(lib/requestDedup.jsの
       // in_progress待ちに対応する画面側)。待っても終わらない場合はこちらで
-      // 諦める(サーバー側のmaxDuration=60秒に対して十分な回数)。
-      const MAX_PROCESSING_CHECKS = 15;
+      // 諦める(3秒×40回=120秒。api/analyze.jsのTOTAL_TIME_BUDGET_MSと揃える)。
+      const MAX_PROCESSING_CHECKS = 40;
       for (let check = 0; ; check++) {
         try {
           response = await fetchWithRetry('/api/analyze', {
